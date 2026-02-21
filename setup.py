@@ -16,27 +16,32 @@ try:
 except ImportError:
     USE_CYTHON = False
 
-# FreeTDS configuration
-FREETDS_PREFIX = os.environ.get("PYMSSQL_FREETDS", "/usr/local")
+# FreeTDS configuration - try common locations
+FREETDS_PREFIX = os.environ.get("PYMSSQL_FREETDS", "/usr")
 FREETDS_INCLUDE = os.path.join(FREETDS_PREFIX, "include")
 FREETDS_LIB = os.path.join(FREETDS_PREFIX, "lib")
+
+# Also check /usr/include directly
+if not os.path.exists(os.path.join(FREETDS_INCLUDE, "sybdb.h")):
+    if os.path.exists("/usr/include/sybdb.h"):
+        FREETDS_INCLUDE = "/usr/include"
 
 # Platform-specific settings
 if sys.platform == "win32":
     LIBRARIES = ["ct", "sybdb"]
     EXTRA_LINK_ARGS = []
 else:
-    LIBRARIES = ["ct", "sybdb", "iconv"]
+    LIBRARIES = ["sybdb", "ct"]
     EXTRA_LINK_ARGS = []
 
 
 def get_extensions():
     """Build list of Cython/C extensions."""
     ext_modules = []
-    
+
     src_dir = Path("src/apymssql")
     pyx_file = src_dir / "_tds.pyx"
-    
+
     if USE_CYTHON and pyx_file.exists():
         # Compile from .pyx
         ext_modules.append(
@@ -64,13 +69,13 @@ def get_extensions():
                     extra_link_args=EXTRA_LINK_ARGS,
                 )
             )
-    
+
     return ext_modules
 
 
 def main():
     ext_modules = get_extensions()
-    
+
     if USE_CYTHON and ext_modules:
         ext_modules = cythonize(
             ext_modules,
@@ -82,7 +87,7 @@ def main():
                 "cdivision": True,
             },
         )
-    
+
     setup(
         ext_modules=ext_modules,
     )

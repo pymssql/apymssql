@@ -41,9 +41,9 @@ paramstyle = "pyformat"
 class Connection:
     """
     DB-API 2.0 compliant connection to Microsoft SQL Server.
-    
+
     This class provides synchronous database access.
-    
+
     Example:
         >>> import apymssql
         >>> conn = apymssql.connect(server="localhost", user="sa", password="secret")
@@ -51,7 +51,7 @@ class Connection:
         >>> cursor.execute("SELECT @@VERSION")
         >>> print(cursor.fetchone())
     """
-    
+
     def __init__(
         self,
         server: str = "localhost",
@@ -72,7 +72,7 @@ class Connection:
     ) -> None:
         """
         Create a new connection to SQL Server.
-        
+
         Args:
             server: Server hostname or IP address.
             port: TCP port number (default: 1433).
@@ -98,7 +98,7 @@ class Connection:
         self._arraysize = arraysize
         self._timeout = timeout
         self._tds_conn: TDSConnection | None = None
-        
+
         # Map TDS version string to constant
         tds_ver_map = {
             "4.2": 4,
@@ -110,7 +110,7 @@ class Connection:
             "7.4": 12,
         }
         tds_ver = tds_ver_map.get(tds_version) if tds_version else TDS_7_4
-        
+
         # Map encryption string to constant
         enc_map = {
             None: None,
@@ -120,7 +120,7 @@ class Connection:
             "require": ENCRYPTION_REQUIRE,
         }
         enc = enc_map.get(encryption)
-        
+
         try:
             self._tds_conn = TDSConnection(
                 server=server,
@@ -135,77 +135,77 @@ class Connection:
                 encryption=enc,
                 read_only=read_only,
             )
-            
+
             if timeout > 0:
                 self._tds_conn.set_query_timeout(timeout)
-            
+
             # Start transaction if not autocommit
             if not autocommit:
                 self._execute_sql("BEGIN TRAN")
-        
+
         except Exception as e:
             if isinstance(e, (InterfaceError, OperationalError)):
                 raise
             raise OperationalError(f"Failed to connect: {e}")
-    
+
     def _execute_sql(self, sql: str) -> None:
         """Execute SQL statement internally."""
         if self._tds_conn is None:
             raise InterfaceError("Connection is closed")
         self._tds_conn.execute_sql(sql.encode('utf-8'))
-    
+
     @property
     def connected(self) -> bool:
         """Check if connection is open."""
         return self._tds_conn is not None and self._tds_conn.connected
-    
+
     @property
     def autocommit_state(self) -> bool:
         """Get autocommit state."""
         return self._autocommit
-    
+
     @property
     def as_dict(self) -> bool:
         """Get default as_dict for cursors."""
         return self._as_dict
-    
+
     @as_dict.setter
     def as_dict(self, value: bool) -> None:
         self._as_dict = value
-    
+
     @property
     def arraysize(self) -> int:
         """Get default arraysize for cursors."""
         return self._arraysize
-    
+
     @arraysize.setter
     def arraysize(self, value: int) -> None:
         if value < 0:
             raise ValueError("arraysize must be >= 0")
         self._arraysize = value
-    
+
     @property
     def tds_version(self) -> tuple[int, int] | None:
         """Get TDS protocol version."""
         if self._tds_conn is None:
             return None
         return self._tds_conn.tds_version
-    
+
     @property
     def identity(self) -> int | None:
         """Get last inserted identity value."""
         if self._tds_conn is None:
             return None
-        
+
         cursor = self.cursor()
         cursor.execute("SELECT SCOPE_IDENTITY()")
         row = cursor.fetchone()
         cursor.close()
-        
+
         if row and row[0] is not None:
             return int(row[0])
         return None
-    
+
     def cursor(
         self,
         as_dict: bool | None = None,
@@ -213,40 +213,40 @@ class Connection:
     ) -> Cursor:
         """
         Create a new cursor.
-        
+
         Args:
             as_dict: Return rows as dictionaries (default: connection default).
             arraysize: Default fetch size (default: connection default).
-            
+
         Returns:
             New Cursor instance.
         """
         if self._tds_conn is None:
             raise InterfaceError("Connection is closed")
-        
+
         if as_dict is None:
             as_dict = self._as_dict
         if arraysize is None:
             arraysize = self._arraysize
-        
+
         return Cursor(self, as_dict, arraysize)
-    
+
     def commit(self) -> None:
         """Commit the current transaction."""
         if self._autocommit:
             return
-        
+
         try:
             self._execute_sql("COMMIT TRAN")
             self._execute_sql("BEGIN TRAN")
         except Exception as e:
             raise OperationalError(f"Failed to commit: {e}")
-    
+
     def rollback(self) -> None:
         """Rollback the current transaction."""
         if self._autocommit:
             return
-        
+
         try:
             self._execute_sql("ROLLBACK TRAN")
             self._execute_sql("BEGIN TRAN")
@@ -254,7 +254,7 @@ class Connection:
             # Ignore "no corresponding BEGIN TRANSACTION" errors
             if "no corresponding BEGIN TRANSACTION" not in str(e):
                 raise OperationalError(f"Failed to rollback: {e}")
-    
+
     def close(self) -> None:
         """Close the connection."""
         if self._tds_conn is not None:
@@ -264,29 +264,29 @@ class Connection:
                     self._execute_sql("ROLLBACK TRAN")
                 except Exception:
                     pass
-            
+
             self._tds_conn.close()
             self._tds_conn = None
-    
+
     def autocommit(self, status: bool) -> None:
         """
         Enable or disable autocommit mode.
-        
+
         Args:
             status: True to enable autocommit, False to disable.
         """
         if status == self._autocommit:
             return
-        
+
         if status:
             # Switching to autocommit: rollback current transaction
             self._execute_sql("ROLLBACK TRAN")
         else:
             # Switching from autocommit: start new transaction
             self._execute_sql("BEGIN TRAN")
-        
+
         self._autocommit = status
-    
+
     def bulk_copy(
         self,
         table_name: str,
@@ -299,7 +299,7 @@ class Connection:
     ) -> int:
         """
         Bulk copy rows to a table.
-        
+
         Args:
             table_name: Target table name.
             rows: Rows to insert.
@@ -308,7 +308,7 @@ class Connection:
             tablock: Use table lock.
             check_constraints: Check constraints during insert.
             fire_triggers: Fire triggers during insert.
-            
+
         Returns:
             Number of rows inserted.
         """
@@ -316,13 +316,13 @@ class Connection:
         # Full BCP implementation would use bcp_* functions
         cursor = self.cursor()
         rows_inserted = 0
-        
+
         # Build INSERT statement
         if column_ids:
             col_names = ", ".join(f"[{i}]" for i in column_ids)
         else:
             col_names = ""
-        
+
         for row in rows:
             values = ", ".join(
                 self._format_value(v) for v in row
@@ -331,16 +331,16 @@ class Connection:
                 sql = f"INSERT INTO {table_name} ({col_names}) VALUES ({values})"
             else:
                 sql = f"INSERT INTO {table_name} VALUES ({values})"
-            
+
             cursor.execute(sql)
             rows_inserted += 1
-            
+
             if rows_inserted % batch_size == 0:
                 self.commit()
-        
+
         cursor.close()
         return rows_inserted
-    
+
     def _format_value(self, value: Any) -> str:
         """Format a value for SQL INSERT."""
         if value is None:
@@ -358,14 +358,14 @@ class Connection:
             return f"'{value.isoformat()}'"
         if isinstance(value, datetime.date):
             return f"'{value.isoformat()}'"
-        
+
         escaped = str(value).replace("'", "''")
         return f"'{escaped}'"
-    
+
     def __enter__(self) -> Connection:
         """Context manager entry."""
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         """Context manager exit."""
         if exc_type is None:
@@ -373,7 +373,7 @@ class Connection:
         else:
             self.rollback()
         self.close()
-    
+
     def __del__(self) -> None:
         """Destructor."""
         self.close()
@@ -400,9 +400,9 @@ def connect(
 ) -> Connection:
     """
     Create a connection to SQL Server.
-    
+
     This is the main entry point for apymssql, following DB-API 2.0.
-    
+
     Args:
         server: Server hostname or IP address.
         user: Username for authentication.
@@ -420,10 +420,10 @@ def connect(
         tds_version: TDS protocol version.
         arraysize: Default fetch size.
         **kwargs: Additional arguments (ignored).
-        
+
     Returns:
         Connection object.
-        
+
     Example:
         >>> import apymssql
         >>> conn = apymssql.connect("localhost", "sa", "password", "mydb")
@@ -464,7 +464,7 @@ def DateFromTicks(ticks: int) -> datetime.date:
 
 def TimeFromTicks(ticks: int) -> datetime.time:
     """Construct time from Unix timestamp."""
-    return datetime.time.fromtimestamp(ticks)
+    return datetime.datetime.fromtimestamp(ticks).time()
 
 
 def TimestampFromTicks(ticks: int) -> datetime.datetime:
@@ -482,7 +482,7 @@ def version_info() -> str:
     """Get version information."""
     import sys
     import platform
-    
+
     return (
         f"apymssql version: 1.0.0\n"
         f"Python: {sys.version}\n"
