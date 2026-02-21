@@ -1,0 +1,72 @@
+[build-system]
+requires = [
+    "setuptools>=68.0",
+    "wheel>=0.41",
+    "Cython>=3.0",
+    "tomli>=2.0; python_version<'3.11'",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apymssql"
+version = "1.0.0"
+description = "Async and sync DB-API driver for Microsoft SQL Server using FreeTDS"
+readme = "README.md"
+license = {text = "LGPL-2.1-or-later"}
+authors = [
+    {name = "apymssql developers"}
+]
+keywords = ["mssql", "SQL Server", "database", "DB-API", "async", "FreeTDS"]
+requires-python = ">=3.9"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU Lesser General Public License v2 or later (LGPLv2+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Cython",
+    "Topic :: Database",
+    "Topic :: Database :: Database Engines/Servers",
+    "Framework :: AsyncIO",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.21",
+    "mypy>=1.0",
+    "ruff>=0.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/apymssql/apymssql"
+Documentation = "https://apymssql.readthedocs.io"
+Repository = "https://github.com/apymssql/apymssql"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+apymssql = ["py.typed", "*.pyx", "*.pxd"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP", "B", "C4", "SIM"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.9"
+strict = true
+warn_return_any = true
+warn_unused_ignores = true
