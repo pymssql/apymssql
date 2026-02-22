@@ -30,6 +30,9 @@ ENV/
 # IDE
 .idea/
 .vscode/
+.ropeproject/
+.eric?project/
+.jedi/
 *.swp
 *.swo
 *~
