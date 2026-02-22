@@ -11,9 +11,9 @@ from apymssql.exceptions import (
     ColumnsWithoutNamesError,
     InterfaceError,
     OperationalError,
-    ProgrammingError,
 )
 from apymssql.types import NoParams
+from apymssql.utils import format_param, format_query
 
 if TYPE_CHECKING:
     from apymssql.aconnection import AsyncConnection
@@ -79,57 +79,6 @@ class AsyncCursor:
             raise InterfaceError("Cursor is closed")
         return self._connection
 
-    def _format_query(self, operation: str, params: Any) -> bytes:
-        """Format query with parameters."""
-        if params is NoParams or params is None:
-            return operation.encode('utf-8')
-
-        if isinstance(params, (list, tuple)):
-            formatted = operation % tuple(self._format_param(p) for p in params)
-        elif isinstance(params, dict):
-            formatted = operation % {
-                k: self._format_param(v) for k, v in params.items()
-            }
-        else:
-            raise ProgrammingError(f"Invalid parameter type: {type(params)}")
-
-        return formatted.encode('utf-8')
-
-    def _format_param(self, value: Any) -> str:
-        """Format a single parameter value for SQL."""
-        if value is None:
-            return "NULL"
-        if isinstance(value, bool):
-            return "1" if value else "0"
-        if isinstance(value, (int, float)):
-            return str(value)
-        if isinstance(value, str):
-            escaped = value.replace("'", "''")
-            return f"'{escaped}'"
-        if isinstance(value, bytes):
-            return f"0x{value.hex()}"
-        if isinstance(value, bytearray):
-            return f"0x{value.hex()}"
-
-        import datetime
-        if isinstance(value, datetime.datetime):
-            return f"'{value.isoformat()}'"
-        if isinstance(value, datetime.date):
-            return f"'{value.isoformat()}'"
-        if isinstance(value, datetime.time):
-            return f"'{value.isoformat()}'"
-
-        from decimal import Decimal
-        if isinstance(value, Decimal):
-            return str(value)
-
-        import uuid
-        if isinstance(value, uuid.UUID):
-            return f"'{str(value)}'"
-
-        escaped = str(value).replace("'", "''")
-        return f"'{escaped}'"
-
     async def execute(
         self,
         operation: str,
@@ -155,7 +104,7 @@ class AsyncCursor:
         self._rowcount = -1
 
         try:
-            query = self._format_query(operation, params)
+            query = format_query(operation, params)
 
             # Run sync execute in thread pool
             loop = asyncio.get_running_loop()
@@ -324,7 +273,7 @@ class AsyncCursor:
         """
         if parameters:
             param_str = ", ".join(
-                self._format_param(p) for p in parameters
+                format_param(p) for p in parameters
             )
             sql = f"EXEC {procname} {param_str}"
         else:
