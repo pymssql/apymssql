@@ -5,6 +5,7 @@ DB-API 2.0 compliant cursor class.
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 from apymssql._tds import ROW_FORMAT_DICT, ROW_FORMAT_TUPLE, TDSConnection
@@ -176,26 +177,40 @@ class Cursor:
         Returns:
             A row as tuple or dict, or None if no more rows.
         """
+        rows = self._fetch(1)
+        return rows[0] if rows else None
+
+    def _fetch(self, size: int | None) -> list[tuple | dict]:
+        """Fetch up to size rows, or all remaining rows."""
         tds = self._check_connection()
 
         if self._description is None:
             raise OperationalError("No query executed")
         if self._finished:
-            return None
+            return []
 
         row_format = ROW_FORMAT_DICT if self._as_dict else ROW_FORMAT_TUPLE
+        rows: list[tuple | dict] = []
+        more = True
+        pause = time.monotonic() + 0.01
         try:
-            row = tds.fetch_row(row_format, self._request)
+            while more and (size is None or len(rows) < size):
+                missing = None if size is None else size - len(rows)
+                more = tds.fetch_block(row_format, missing, self._request, rows)
+                if more and time.monotonic() >= pause:
+                    # Otherwise this thread takes the lock again before a waiting thread,
+                    # for example one that closes the connection, can wake up
+                    time.sleep(0.00005)
+                    pause = time.monotonic() + 0.01
         except Exception as e:
             raise OperationalError(f"Fetch failed: {e}")
+        finally:
+            self._rownumber += len(rows)
 
-        if row is None:
+        if not more:
             self._rowcount = tds.rows_affected
             self._finished = True
-            return None
-
-        self._rownumber += 1
-        return row
+        return rows
 
     def fetchmany(self, size: int | None = None) -> list[tuple | dict]:
         """
@@ -212,14 +227,7 @@ class Cursor:
         else:
             self._arraysize = size
 
-        rows = []
-        for _ in range(size):
-            row = self.fetchone()
-            if row is None:
-                break
-            rows.append(row)
-
-        return rows
+        return self._fetch(size) if size > 0 else []
 
     def fetchall(self) -> list[tuple | dict]:
         """
@@ -228,14 +236,7 @@ class Cursor:
         Returns:
             List of rows.
         """
-        rows = []
-        while True:
-            row = self.fetchone()
-            if row is None:
-                break
-            rows.append(row)
-
-        return rows
+        return self._fetch(None)
 
     def scroll(self, value: int, mode: str = "relative") -> None:
         """

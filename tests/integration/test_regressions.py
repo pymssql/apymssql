@@ -4,7 +4,10 @@ import asyncio
 import datetime
 import gc
 import re
+import signal
+import threading
 import time
+import uuid
 import weakref
 from decimal import Decimal
 
@@ -225,6 +228,105 @@ async def test_binary_parameter(run, data):
 async def test_zero_character_does_not_cut_the_statement(run):
     with pytest.raises(apymssql.OperationalError, match="zero"):
         await run("execute", "SELECT 1 --\0\nWHERE 1 = 0")
+
+
+async def test_result_larger_than_a_block(run):
+    await run("execute", """
+        SELECT TOP 6000 n, CASE n % 3 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE REPLICATE('x', n % 500) END
+        FROM (SELECT ROW_NUMBER() OVER (ORDER BY a.number) AS n
+              FROM master..spt_values a CROSS JOIN master..spt_values b) AS t ORDER BY n;
+        SELECT 'next'
+    """)
+    rows = await run("fetchmany", 4500)
+    rows.append(await run("fetchone"))
+    rows += await run("fetchall")
+    assert rows == [(n, (None, "", "x" * (n % 500))[n % 3]) for n in range(1, 6001)]
+    assert run.cursor.rownumber == run.cursor.rowcount == 6000
+    assert await run("nextset") is True
+    assert await run("fetchall") == [("next",)]
+
+
+async def test_value_larger_than_a_block(run):
+    await run("execute", """
+        SELECT REPLICATE(CAST('x' AS VARCHAR(MAX)), n) FROM (VALUES (3000000), (0), (5)) AS t (n)
+    """)
+    assert [len(row[0]) for row in await run("fetchall")] == [3000000, 0, 5]
+
+
+MANY_ROWS = """
+    SELECT TOP 20000000 a.number, NEWID() AS id, b.number AS other
+    FROM master..spt_values a CROSS JOIN master..spt_values b CROSS JOIN master..spt_values c
+"""
+
+
+def test_signal_stops_fetchall(params):
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    conn = apymssql.connect(**params)
+    cursor = conn.cursor()
+    cursor.execute(MANY_ROWS)
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, 0.2)
+    start = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            cursor.fetchall()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert time.monotonic() - start < 2
+    cursor.execute("SELECT 1")
+    assert cursor.fetchall() == [(1,)]
+    conn.close()
+
+
+def test_other_thread_closes_during_fetchall(params):
+    conn = apymssql.connect(**params)
+    cursor = conn.cursor()
+    cursor.execute(MANY_ROWS)
+    timer = threading.Timer(0.2, conn.close)
+    timer.start()
+    start = time.monotonic()
+    with pytest.raises(apymssql.Error):
+        cursor.fetchall()
+    assert time.monotonic() - start < 2
+    timer.join()
+
+
+@pytest.mark.parametrize("action", ["close", "rollback", "execute", "fetchone"])
+def test_connection_used_while_converting_a_row(params, monkeypatch, action):
+    # As a signal handler or __del__() could do it
+    conn = apymssql.connect(**params)
+    cursor = conn.cursor()
+    cursor.execute("SELECT NEWID(), REPLICATE('x', 100), n FROM (VALUES (1), (2)) AS t (n)")
+    results = []
+
+    class UUID(uuid.UUID):
+        def __init__(self, **kwargs):
+            monkeypatch.undo()
+            if action in ("close", "rollback"):
+                getattr(conn, action)()
+            elif action == "execute":
+                other = conn.cursor()
+                other.execute("SELECT 1, 2 UNION ALL SELECT 3, 4")
+                results.extend(other.fetchall())
+            else:
+                with pytest.raises(apymssql.OperationalError):
+                    cursor.fetchone()
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(uuid, "UUID", UUID)
+    if action == "fetchone":
+        assert [row[1:] for row in cursor.fetchall()] == [("x" * 100, 1), ("x" * 100, 2)]
+    else:
+        with pytest.raises(apymssql.OperationalError):
+            cursor.fetchall()
+    assert results == ([(1, 2), (3, 4)] if action == "execute" else [])
+    if action != "close":
+        cursor.execute("SELECT 5")
+        assert cursor.fetchall() == [(5,)]
+    conn.close()
 
 
 async def test_money(run):

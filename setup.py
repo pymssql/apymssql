@@ -52,7 +52,7 @@ def get_extensions():
                 library_dirs=[FREETDS_LIB],
                 libraries=LIBRARIES,
                 extra_link_args=EXTRA_LINK_ARGS,
-                define_macros=[("CYTHON_LIMITED_API", "1"), ("MSDBLIB", "1")],
+                define_macros=[("MSDBLIB", "1")],
             )
         )
     else:

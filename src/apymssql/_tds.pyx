@@ -11,11 +11,17 @@ import datetime
 import decimal
 import threading
 import uuid
+from cpython.datetime cimport date_new, datetime_new, import_datetime, time_new
 from cpython.mem cimport PyMem_Malloc, PyMem_Free
 from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_set
+from cpython.ref cimport Py_INCREF
+from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
+from cpython.unicode cimport PyUnicode_DecodeASCII, PyUnicode_DecodeUTF8
 from libc.errno cimport EAGAIN, EINTR, errno
 from libc.stdio cimport snprintf
-from libc.string cimport strncpy
+from libc.stdlib cimport free, realloc
+from libc.string cimport memcpy, memset, strncpy
+from posix.time cimport CLOCK_MONOTONIC, clock_gettime, timespec
 
 from apymssql._tds cimport (
     DBINT, DBPROCESS, LOGINREC, RETCODE, BYTE,
@@ -40,6 +46,9 @@ from apymssql._tds cimport (
     DBVERSION_74,
 )
 
+cdef extern from "Python.h":
+    Py_ssize_t PY_SSIZE_T_MAX
+
 cdef extern from "pythread.h" nogil:
     # Does not need the GIL, but cpython.pythread declares it without nogil
     void *PyThread_tss_get(Py_tss_t *key)
@@ -52,6 +61,15 @@ cdef extern from "sys/socket.h" nogil:
 # Compile-time constants
 DEF MAX_MSG_SIZE = 8192
 DEF NUMERIC_BUF_SIZE = 45
+# A block of rows ends at one of these limits. Converting it keeps the GIL, so larger
+# blocks would stop other threads, such as that of the event loop, for longer.
+DEF MAX_BLOCK_VALUES = 4096
+DEF MAX_BLOCK_BYTES = 262144
+# If the server sends rows slowly, a sync fetch can still be interrupted between blocks
+DEF MAX_BLOCK_MILLISECONDS = 50
+
+import_datetime()
+cdef object _Decimal = decimal.Decimal
 
 # Module state
 cdef bint _initialized = False
@@ -301,6 +319,101 @@ def shutdown() -> None:
         _initialized = False
 
 
+# Rows
+#
+# Handing over the GIL for every row is slow when other threads want it too. So rows are
+# copied in blocks without the GIL, and then converted to Python objects.
+
+cdef struct Value:
+    size_t offset  # In the data of the block
+    int length  # -1 for NULL
+
+
+cdef struct Block:
+    char *data
+    size_t data_size  # Allocated
+    Value *values
+    size_t values_size  # Allocated
+    int columns
+    int rows
+    int next  # The first row that was not converted yet
+    bint ended  # No more rows; rtc is the last result of dbnextrow()
+    int rtc
+
+
+cdef void *_grow(void *memory, size_t *size, size_t needed) noexcept nogil:
+    """Return memory for needed bytes, or NULL; then the old memory is still valid."""
+    cdef size_t new_size = size[0] * 2
+
+    if new_size < needed:
+        new_size = needed
+    memory = realloc(memory, new_size)
+    if memory != NULL:
+        size[0] = new_size
+    return memory
+
+
+cdef long long _milliseconds() noexcept nogil:
+    cdef timespec now
+
+    clock_gettime(CLOCK_MONOTONIC, &now)
+    return <long long>now.tv_sec * 1000 + now.tv_nsec // 1000000
+
+
+cdef int _read_block(DBPROCESS *dbproc, Block *block, int max_rows) noexcept nogil:
+    """Read up to max_rows rows, but at least one if there is one. Return -1 without memory."""
+    cdef size_t used = 0
+    cdef size_t length
+    cdef size_t needed
+    cdef Value *value
+    cdef void *memory
+    cdef BYTE *data
+    cdef int col
+    cdef long long end = _milliseconds() + MAX_BLOCK_MILLISECONDS
+
+    block.rows = 0
+    block.next = 0
+    while block.rows < max_rows:
+        if block.rows > 0 and (
+                used >= MAX_BLOCK_BYTES
+                or (block.rows + 1) * block.columns > MAX_BLOCK_VALUES
+                or _milliseconds() >= end):
+            break
+
+        block.rtc = dbnextrow(dbproc)
+        if block.rtc == NO_MORE_ROWS or block.rtc == FAIL:
+            block.ended = True
+            break
+
+        needed = <size_t>(block.rows + 1) * block.columns * sizeof(Value)
+        if needed > block.values_size:
+            memory = _grow(block.values, &block.values_size, needed)
+            if memory == NULL:
+                return -1
+            block.values = <Value *>memory
+        value = block.values + <size_t>block.rows * block.columns
+
+        for col in range(block.columns):
+            data = dbdata(dbproc, col + 1)
+            value.offset = used
+            if data == NULL:  # Only NULL has no data; an empty value has length 0
+                value.length = -1
+            else:
+                value.length = dbdatlen(dbproc, col + 1)
+                length = <size_t>value.length
+                needed = used + ((length + 7) & ~<size_t>7)  # Aligned for any type
+                if needed > block.data_size or block.data == NULL:
+                    memory = _grow(block.data, &block.data_size, needed + 8)
+                    if memory == NULL:
+                        return -1
+                    block.data = <char *>memory
+                memcpy(block.data + used, data, length)
+                used = needed
+            value += 1
+        block.rows += 1
+    return 0
+
+
 cdef class TDSConnection:
     """
     Low-level connection to SQL Server via FreeTDS.
@@ -315,6 +428,11 @@ cdef class TDSConnection:
     cdef readonly object lock
     cdef readonly int request  # Number of the last statement
     cdef bint _pending  # The last statement may have unread results
+    cdef Block _block  # Rows that were read, but not converted yet
+    cdef list _names  # Column names of the current result set, once a row was read
+    cdef int *_types  # And the column types
+    cdef bint _converting  # _take_row() uses the memory of _block and _types
+    cdef bint _detached  # That memory is no longer in use here; _take_row() frees it
     cdef int _tds_version
     cdef object _charset
 
@@ -324,6 +442,11 @@ cdef class TDSConnection:
         self._tds_version = 0
         self.request = 0
         self._pending = False
+        memset(&self._block, 0, sizeof(Block))
+        self._names = None
+        self._types = NULL
+        self._converting = False
+        self._detached = False
         self.lock = threading.RLock()
         self._error = <ErrorState *>PyMem_Malloc(sizeof(ErrorState))
         if self._error == NULL:
@@ -444,6 +567,7 @@ cdef class TDSConnection:
     def __dealloc__(self):
         # No other thread can use the connection here, so the lock is not needed
         self._close()
+        free(self._types)
         PyMem_Free(self._error)
 
     def __enter__(self):
@@ -503,6 +627,8 @@ cdef class TDSConnection:
         self.dbproc = NULL
         self._tds_version = 0
         self._pending = False
+        self._drop_rows()
+        self._free_block()
         if dbproc != NULL:
             with nogil:
                 dbclose(dbproc)
@@ -529,8 +655,34 @@ cdef class TDSConnection:
         clear_error(self._error)
         raise RuntimeError(err_msg or "Unknown error")
 
+    cdef void _free_block(self):
+        """Free the memory of the rows, or leave that to _take_row() if it uses it."""
+        if self._converting and not self._detached:
+            self._detached = True
+            self._types = NULL
+        else:
+            free(self._block.data)
+            free(self._block.values)
+        memset(&self._block, 0, sizeof(Block))
+
+    cdef void _trim_block(self):
+        """Don't keep the memory of a very large value."""
+        if self._block.data_size > 4 * MAX_BLOCK_BYTES:
+            self._free_block()
+
+    cdef void _drop_rows(self):
+        """Forget the current result set in memory; the caller holds the lock."""
+        self._names = None
+        if self._converting and not self._detached:
+            self._free_block()
+        self._block.rows = 0
+        self._block.next = 0
+        self._block.ended = False
+        self._trim_block()
+
     cdef void _drop_results(self):
         """Drop unread results of the last statement; the caller holds the lock."""
+        self._drop_rows()
         if self._pending:
             self._pending = False
             with nogil:
@@ -562,6 +714,7 @@ cdef class TDSConnection:
         """
         cdef RETCODE rtc
 
+        self._drop_rows()
         self._check_error(SUCCEED)  # An error that came before the results
         while True:
             with nogil:
@@ -664,114 +817,107 @@ cdef class TDSConnection:
         with self.lock:
             return dbcollen(self.dbproc, col)
 
-    cdef object _convert_value(self, BYTE *data, int dbtype, int length):
+    cdef object _convert_value(self, char *data, int dbtype, int length):
         """Convert database value to Python object."""
         cdef char buf[NUMERIC_BUF_SIZE]
         cdef int converted_len
-        cdef double dval
-        cdef float fval
-        cdef int ival
         cdef long long llval
-        cdef short sval
-        cdef unsigned char ucval
         cdef DBDATEREC2 di
 
-        # Only NULL has no data; an empty value has length 0
-        if data == NULL:
-            return None
+        # Character types
+        if dbtype == SQLCHAR or dbtype == SQLVARCHAR or dbtype == SQLTEXT:
+            return PyUnicode_DecodeUTF8(data, length, "replace")
 
         # Boolean
         if dbtype == SQLBIT:
-            return bool((<int *>data)[0])
+            return (<unsigned char *>data)[0] != 0
 
         # Integer types
         if dbtype == SQLINT1:
-            ucval = (<unsigned char *>data)[0]
-            return int(ucval)
+            return (<unsigned char *>data)[0]
         if dbtype == SQLINT2:
-            sval = (<short *>data)[0]
-            return int(sval)
+            return (<short *>data)[0]
         if dbtype == SQLINT4:
-            ival = (<int *>data)[0]
-            return int(ival)
+            return (<int *>data)[0]
         if dbtype == SQLINT8:
-            llval = (<long long *>data)[0]
-            return int(llval)
+            return (<long long *>data)[0]
 
         # Float types
         if dbtype == SQLREAL:
-            fval = (<float *>data)[0]
-            return float(fval)
+            return <double>(<float *>data)[0]
         if dbtype == SQLFLT8:
-            dval = (<double *>data)[0]
-            return float(dval)
+            return (<double *>data)[0]
 
         # Money: an integer of 1/10000, for MONEY with the high half first
         if dbtype == SQLMONEY:
             llval = ((<long long>(<int *>data)[0]) << 32) | (<unsigned int *>data)[1]
-            return decimal.Decimal(f"{llval}E-4")
+            return _Decimal(f"{llval}E-4")
         if dbtype == SQLMONEY4:
-            return decimal.Decimal(f"{(<int *>data)[0]}E-4")
+            return _Decimal(f"{(<int *>data)[0]}E-4")
 
         # Decimal/Numeric
         if dbtype == SQLDECIMAL or dbtype == SQLNUMERIC:
             converted_len = dbconvert(
-                self.dbproc, dbtype, data, -1,
+                self.dbproc, dbtype, <BYTE *>data, -1,
                 SYBCHAR, <BYTE *>buf, NUMERIC_BUF_SIZE
             )
-            if converted_len > 0:
-                try:
-                    with decimal.localcontext() as ctx:
-                        ctx.prec = 28
-                        return decimal.Decimal(buf[:converted_len].decode('utf-8'))
-                except:
-                    pass
+            if converted_len > 0:  # Decimal() is exact, whatever the context says
+                return _Decimal(PyUnicode_DecodeASCII(buf, converted_len, NULL))
             return None
 
         # Date/time types
         if (dbtype == SQLDATE or dbtype == SQLTIME or dbtype == SQLDATETIME2
                 or dbtype == SQLDATETIME or dbtype == SQLDATETIM4
                 or dbtype == SQLDATETIMEOFFSET):
-            if dbanydatecrack(self.dbproc, &di, dbtype, data) != SUCCEED:
+            if dbanydatecrack(self.dbproc, &di, dbtype, <BYTE *>data) != SUCCEED:
                 raise RuntimeError(f"Failed to convert date/time value of type {dbtype}")
             if dbtype == SQLDATE:
-                return datetime.date(di.year, di.month, di.day)
+                return date_new(di.year, di.month, di.day)
             # Python has microseconds, SQL Server up to 100 ns: drop the last digit
             if dbtype == SQLTIME:
-                return datetime.time(di.hour, di.minute, di.second, di.nanosecond // 1000)
+                return time_new(
+                    di.hour, di.minute, di.second, di.nanosecond // 1000, None)
             tz = None
             if dbtype == SQLDATETIMEOFFSET:
                 tz = datetime.timezone(datetime.timedelta(minutes=di.tzone))
-            return datetime.datetime(di.year, di.month, di.day, di.hour, di.minute,
-                                     di.second, di.nanosecond // 1000, tz)
-
-        # Character types
-        if dbtype == SQLCHAR or dbtype == SQLVARCHAR or dbtype == SQLTEXT:
-            try:
-                return (<char *>data)[:length].decode('utf-8', errors='replace')
-            except:
-                pass
-            return (<char *>data)[:length]
+            return datetime_new(di.year, di.month, di.day, di.hour, di.minute,
+                                di.second, di.nanosecond // 1000, tz)
 
         # Binary types
         if dbtype == SQLBINARY or dbtype == SQLVARBINARY or dbtype == SQLIMAGE:
-            return bytes((<char *>data)[:length])
+            return data[:length]
 
         # UUID
-        if dbtype == 36:  # SQLUNIQUEIDENTIFIER
-            try:
-                return uuid.UUID(bytes_le=bytes((<char *>data)[:length]))
-            except:
-                pass
+        if dbtype == 36:  # SQLUNIQUEIDENTIFIER, always 16 bytes
+            return uuid.UUID(bytes_le=data[:length])
 
         # Default: return as bytes
-        return bytes((<char *>data)[:length])
+        return data[:length]
 
     def fetch_row(self, int row_format = ROW_FORMAT_TUPLE, request = None):
         """Fetch next row from result set; request is the result of execute_sql()."""
         with self.lock:
             self._check_request(request)
-            return self._fetch_row(row_format)
+            return self._take_row(row_format) if self._has_row(1) else None
+
+    def fetch_block(self, int row_format, size, request, list rows) -> bool:
+        """
+        Add some of the next rows to rows, at most size; return False after the last row.
+
+        Unlike fetch_rows(), this returns soon if there are many rows, so that the caller
+        can be interrupted, and other threads can use the connection.
+        """
+        cdef Py_ssize_t missing = (
+            PY_SSIZE_T_MAX if size is None else min(size, PY_SSIZE_T_MAX))
+
+        with self.lock:
+            self._check_request(request)
+            if not self._has_row(missing):
+                return False
+            while missing > 0 and self._block.next < self._block.rows:
+                rows.append(self._take_row(row_format))
+                missing -= 1
+        return True
 
     def fetch_rows(self, int row_format = ROW_FORMAT_TUPLE, size = None,
                    request = None, list rows = None) -> list:
@@ -782,61 +928,120 @@ cdef class TDSConnection:
         """
         if rows is None:
             rows = []
-        if size is not None:
-            size += len(rows)
+        cdef Py_ssize_t missing = (
+            PY_SSIZE_T_MAX if size is None else min(size, PY_SSIZE_T_MAX))
 
         with self.lock:
             self._check_request(request)
-            while size is None or len(rows) < size:
-                row = self._fetch_row(row_format)
-                if row is None:
-                    break
-                rows.append(row)
+            while missing > 0 and self._has_row(missing):
+                rows.append(self._take_row(row_format))
+                missing -= 1
         return rows
 
-    cdef object _fetch_row(self, int row_format):
-        """Fetch next row from result set; the caller holds the lock."""
-        cdef int rtc
-        cdef int num_cols
+    cdef int _read_columns(self) except -1:
+        """Remember the columns of the current result set; the caller holds the lock."""
         cdef int col
-        cdef BYTE *data
-        cdef int length
-        cdef int dbtype
-        cdef list row_list
-        cdef dict row_dict
-        cdef str col_name
+        cdef int columns = dbnumcols(self.dbproc)
+        cdef int *types = <int *>realloc(self._types, (columns + 1) * sizeof(int))
 
+        if types == NULL:
+            raise MemoryError()
+        self._types = types
+        for col in range(columns):
+            types[col] = dbcoltype(self.dbproc, col + 1)
+        self._block.columns = columns
+        self._names = [self.get_column_name(col + 1) for col in range(columns)]
+        return 0
+
+    cdef int _has_row(self, Py_ssize_t max_rows) except -1:
+        """
+        Return 1 if _take_row() can be called, and 0 after the last row.
+
+        If necessary, this reads a block of up to max_rows rows. The caller holds the lock.
+        """
+        cdef Block *block = &self._block
+        cdef int count = <int>min(max_rows, MAX_BLOCK_VALUES)
+        cdef int result
+        cdef int rtc
+
+        if self._converting and not self._detached:  # In a signal handler or __del__()
+            raise RuntimeError("The connection is already fetching a row")
+        if block.next < block.rows:
+            return 1
         if not self._pending:
-            return None
+            return 0
+        if not block.ended:
+            if self._names is None:
+                self._read_columns()
+            with nogil:
+                result = _read_block(self.dbproc, block, count)
+            if result != 0:
+                self._drop_results()
+                raise MemoryError("Not enough memory for the rows")
+            if block.rows > 0:
+                return 1
+        rtc = block.rtc
+        block.ended = False
+        self._trim_block()
+        self._check_error(rtc)
+        return 0
 
-        with nogil:
-            rtc = dbnextrow(self.dbproc)
+    cdef object _take_row(self, int row_format):
+        """Convert the next row of the block; the caller holds the lock."""
+        # Creating objects can run other Python code in this thread, such as a signal
+        # handler. If that closes the connection or starts a statement, the memory in
+        # use here is detached from the connection instead of freed.
+        cdef char *data = self._block.data
+        cdef Value *values = self._block.values
+        cdef int *types = self._types
+        cdef Value *value = values + <size_t>self._block.next * self._block.columns
+        cdef int columns = self._block.columns
+        cdef list names = self._names
+        cdef bint outer_converting = self._converting
+        cdef bint outer_detached = self._detached
+        cdef bint detached
+        cdef object row
 
-        if rtc == NO_MORE_ROWS or rtc == FAIL:
-            self._check_error(rtc)
-            return None
+        self._block.next += 1
+        self._converting = True
+        self._detached = False
+        try:
+            row = self._convert_row(row_format, data, value, types, columns, names)
+        finally:
+            detached = self._detached
+            self._converting = outer_converting
+            self._detached = outer_detached
+            if detached:
+                free(data)
+                free(values)
+                free(types)
+        if detached:
+            raise RuntimeError("The connection was closed or used while fetching a row")
+        return row
 
-        num_cols = dbnumcols(self.dbproc)
+    cdef object _convert_row(self, int row_format, char *data, Value *value, int *types,
+                             int columns, list names):
+        cdef int col
+        cdef object item
+        cdef tuple row
+        cdef dict row_dict
 
         if row_format == ROW_FORMAT_TUPLE:
-            row_list = []
-            for col in range(1, num_cols + 1):
-                data = dbdata(self.dbproc, col)
-                length = dbdatlen(self.dbproc, col)
-                dbtype = dbcoltype(self.dbproc, col)
-                row_list.append(self._convert_value(data, dbtype, length))
-            return tuple(row_list)
+            row = PyTuple_New(columns)
+            for col in range(columns):
+                item = None if value[col].length < 0 else self._convert_value(
+                    data + value[col].offset, types[col], value[col].length)
+                Py_INCREF(item)  # PyTuple_SET_ITEM takes over a reference
+                PyTuple_SET_ITEM(row, col, item)
+            return row
 
-        else:  # ROW_FORMAT_DICT
-            row_dict = {}
-            for col in range(1, num_cols + 1):
-                data = dbdata(self.dbproc, col)
-                length = dbdatlen(self.dbproc, col)
-                dbtype = dbcoltype(self.dbproc, col)
-                col_name = self.get_column_name(col)
-                if col_name:
-                    row_dict[col_name] = self._convert_value(data, dbtype, length)
-            return row_dict
+        row_dict = {}
+        for col in range(columns):
+            name = names[col]
+            if name:
+                row_dict[name] = None if value[col].length < 0 else self._convert_value(
+                    data + value[col].offset, types[col], value[col].length)
+        return row_dict
 
     @property
     def rows_affected(self) -> int:
@@ -852,11 +1057,13 @@ cdef class TDSConnection:
             self._check_request(request)
             if not self._pending:
                 return False
-            with nogil:
-                while True:
-                    rtc = dbnextrow(self.dbproc)
-                    if rtc == NO_MORE_ROWS or rtc == FAIL:
-                        break
+            rtc = self._block.rtc
+            if not self._block.ended:
+                with nogil:
+                    while True:
+                        rtc = dbnextrow(self.dbproc)
+                        if rtc == NO_MORE_ROWS or rtc == FAIL:
+                            break
             self._check_error(rtc)
             return self._find_result() == 1
 
