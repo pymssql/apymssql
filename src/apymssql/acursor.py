@@ -5,6 +5,7 @@ Asynchronous Cursor implementation for apymssql.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Sequence
 
 from apymssql._tds import ROW_FORMAT_DICT, ROW_FORMAT_TUPLE, TDSConnection
@@ -51,6 +52,12 @@ class AsyncCursor:
         self._finished = True  # No rows left in the current result set
         self._no_more_sets = True
         self._interrupted = False
+        self._drop_ahead()
+
+    def _drop_ahead(self) -> None:
+        self._ahead: deque[tuple | dict] = deque()  # Rows that were read ahead
+        self._ahead_rowcount: int | None = None  # Set if the last row was read ahead
+        self._ahead_error: Exception | None = None  # The error after the rows
 
     @property
     def description(self) -> list[tuple] | None:
@@ -84,13 +91,47 @@ class AsyncCursor:
             raise InterfaceError("Cursor is closed")
         return self._connection
 
+    async def _get_tds(self, ready: bool) -> TDSConnection:
+        """Get the TDS connection; if ready, nothing more has to be read from it."""
+        conn = self._check_connection()
+        tds = conn._tds_conn
+        # What was read ahead stays valid if the connection was lost while reading
+        if ready and tds is not None and tds.request == self._request:
+            return tds
+        return await conn._get_tds_connection()
+
+    @property
+    def _row_format(self) -> int:
+        return ROW_FORMAT_DICT if self._as_dict else ROW_FORMAT_TUPLE
+
     # The blocking work of the methods below, for AsyncConnection._run()
 
     @staticmethod
-    def _execute(tds: TDSConnection, query: bytes) -> tuple[int, list[tuple], int]:
-        """Execute a query; return its request, column descriptions and row count."""
-        request = tds.execute_sql(query)
-        return request, tds.get_column_descriptions(), tds.rows_affected
+    def _read_ahead(
+        tds: TDSConnection, row_format: int, count: int,
+    ) -> tuple[list[tuple | dict], int | None, Exception | None]:
+        """Read rows; return them, after the last row the row count, and the error."""
+        rows: list[tuple | dict] = []
+        try:
+            tds.fetch_rows(row_format, count, None, rows)
+            return rows, tds.rows_affected if len(rows) < count else None, None
+        except Exception as e:
+            # For the fetch that gets to it. The traceback would keep the connection alive
+            return rows, None, e.with_traceback(None)
+
+    @classmethod
+    def _describe(cls, tds: TDSConnection, row_format: int, count: int) -> tuple:
+        """Return descriptions and row count of the result set, and rows read ahead."""
+        description, rowcount = tds.get_column_descriptions(), tds.rows_affected
+        ahead = cls._read_ahead(tds, row_format, count) if description else ([], None, None)
+        return description, rowcount, ahead
+
+    @classmethod
+    def _execute(
+        cls, tds: TDSConnection, query: bytes, row_format: int, count: int,
+    ) -> tuple[int, tuple]:
+        """Execute a query; return its request and the first result set."""
+        return tds.execute_sql(query), cls._describe(tds, row_format, count)
 
     @staticmethod
     def _fetch_rows(
@@ -101,16 +142,24 @@ class AsyncCursor:
         finished = size is None or len(rows) < size
         return rows, tds.rows_affected if finished else None
 
-    @staticmethod
-    def _next_result(tds: TDSConnection, request: int) -> tuple[list[tuple], int] | None:
-        """Move to the next result set; return its descriptions and row count, or None."""
+    @classmethod
+    def _next_result(
+        cls, tds: TDSConnection, row_format: int, count: int, request: int,
+    ) -> tuple | None:
+        """Move to the next result set and return it, or None."""
         if not tds.next_result(request):
             return None
-        return tds.get_column_descriptions(), tds.rows_affected
+        return cls._describe(tds, row_format, count)
 
-    async def _read(self, function: Callable[..., Any], *args: Any) -> Any:
+    def _set_result(self, description: list[tuple], rowcount: int, ahead: tuple) -> None:
+        self._description, self._rowcount = description, rowcount
+        rows, self._ahead_rowcount, self._ahead_error = ahead
+        self._ahead = deque(rows)
+
+    async def _read(
+        self, tds: TDSConnection, function: Callable[..., Any], *args: Any,
+    ) -> Any:
         """Call a function that reads results of the last statement."""
-        tds = await self._check_connection()._get_tds_connection()
         try:
             return await self._connection._run(tds, function, *args, self._request)
         except asyncio.CancelledError:
@@ -145,14 +194,16 @@ class AsyncCursor:
         self._rowcount = -1
         self._finished = self._no_more_sets = True
         self._interrupted = False
+        self._drop_ahead()
 
         try:
             query = format_query(operation, params)
 
             # Run sync execute in thread pool
-            self._request, self._description, self._rowcount = await conn._run(
-                tds, self._execute, query,
+            self._request, result = await conn._run(
+                tds, self._execute, query, self._row_format, conn._read_ahead_count,
             )
+            self._set_result(*result)
             self._finished = self._no_more_sets = not self._description
 
             if self._as_dict and self._description:
@@ -210,8 +261,11 @@ class AsyncCursor:
         return rows[0] if rows else None
 
     async def _fetch(self, size: int | None) -> list[tuple | dict]:
-        """Fetch up to size rows, or all remaining rows, in one executor call."""
-        await self._check_connection()._get_tds_connection()
+        """Fetch up to size rows, or all remaining rows, in at most one executor call."""
+        enough = size is not None and size <= len(self._ahead)
+        ready = (enough or self._ahead_rowcount is not None
+                 or self._ahead_error is not None)
+        tds = await self._get_tds(ready)
         self._check_interrupted()
 
         if self._description is None:
@@ -219,13 +273,29 @@ class AsyncCursor:
         if self._finished:
             return []
 
-        row_format = ROW_FORMAT_DICT if self._as_dict else ROW_FORMAT_TUPLE
+        if ready and tds.request != self._request:
+            self._drop_ahead()
+            raise OperationalError(
+                "Fetch failed: A newer statement on this connection dropped the results")
 
-        # Run sync fetch in thread pool
-        try:
-            rows, rowcount = await self._read(self._fetch_rows, row_format, size)
-        except Exception as e:
-            raise OperationalError(f"Fetch failed: {e}")
+        if enough:
+            rows, rowcount = [self._ahead.popleft() for _ in range(size)], None
+        else:
+            rows, rowcount, error = (
+                list(self._ahead), self._ahead_rowcount, self._ahead_error)
+            self._drop_ahead()
+            if error is not None:
+                raise OperationalError(f"Fetch failed: {error}") from error
+            try:
+                if not ready:
+                    # Run sync fetch in thread pool
+                    more, rowcount = await self._read(
+                        tds, self._fetch_rows, self._row_format,
+                        None if size is None else size - len(rows),
+                    )
+                    rows += more
+            except Exception as e:
+                raise OperationalError(f"Fetch failed: {e}")
 
         if rowcount is not None:
             self._rowcount = rowcount
@@ -267,6 +337,7 @@ class AsyncCursor:
         """Close the cursor."""
         self._connection = None
         self._description = None
+        self._drop_ahead()
 
     def __aiter__(self) -> AsyncCursor:
         """Async iteration over rows."""
@@ -330,18 +401,26 @@ class AsyncCursor:
         Returns:
             True if more results, None if no more results.
         """
-        await self._check_connection()._get_tds_connection()
+        tds = await self._get_tds(ready=self._ahead_error is not None)
         self._check_interrupted()
         if self._no_more_sets:
             return None
 
+        error = self._ahead_error if tds.request == self._request else None
+        self._drop_ahead()
+        if error is not None:
+            raise OperationalError(
+                f"Failed to move to the next result set: {error}") from error
         try:
-            result = await self._read(self._next_result)
+            result = await self._read(
+                tds, self._next_result, self._row_format,
+                self._connection._read_ahead_count,
+            )
         except Exception as e:
             raise OperationalError(f"Failed to move to the next result set: {e}")
 
         if result is not None:
-            self._description, self._rowcount = result
+            self._set_result(*result)
             self._rownumber = 0
             self._finished = False
             return True

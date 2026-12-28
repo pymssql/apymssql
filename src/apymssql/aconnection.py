@@ -5,13 +5,13 @@ Asynchronous Connection implementation for apymssql.
 from __future__ import annotations
 
 import asyncio
-import threading
 from typing import TYPE_CHECKING, Any, Callable
 
 from apymssql._tds import TDSConnection
 from apymssql.acursor import AsyncCursor
 from apymssql.exceptions import InterfaceError, OperationalError
 from apymssql.utils import (
+    DEFAULT_READ_AHEAD_COUNT,
     AwaitableContext,
     commit_transaction,
     parse_encryption,
@@ -56,8 +56,12 @@ class AsyncConnection:
         read_only: bool = False,
         as_dict: bool = False,
         arraysize: int = 1,
+        read_ahead_count: int = DEFAULT_READ_AHEAD_COUNT,
     ) -> None:
         """Initialize connection parameters."""
+        if read_ahead_count < 0:
+            raise ValueError("read_ahead_count must be >= 0")
+
         self._server = server
         self._port = port
         self._user = user
@@ -71,6 +75,7 @@ class AsyncConnection:
         self._read_only = read_only
         self._as_dict = as_dict
         self._arraysize = arraysize
+        self._read_ahead_count = read_ahead_count
 
         self._tds_version = parse_tds_version(tds_version)
         self._encryption = parse_encryption(encryption)
@@ -151,16 +156,16 @@ class AsyncConnection:
         wait for it. One that still waits for the lock must not run any more: the
         connection may have another user by then.
         """
-        abandoned = threading.Event()
+        abandoned = False
 
         def work() -> Any:
             with tds.lock:
-                return None if abandoned.is_set() else function(tds, *args)
+                return None if abandoned else function(tds, *args)
 
         try:
             return await asyncio.get_running_loop().run_in_executor(None, work)
         except asyncio.CancelledError:
-            abandoned.set()
+            abandoned = True
             raise
 
     @staticmethod
@@ -351,6 +356,7 @@ async def async_connect(
     autocommit: bool = False,
     tds_version: str | None = None,
     arraysize: int = 1,
+    read_ahead_count: int = DEFAULT_READ_AHEAD_COUNT,
     **kwargs: Any,
 ) -> AsyncConnection:
     """
@@ -372,6 +378,7 @@ async def async_connect(
         autocommit: Autocommit mode.
         tds_version: TDS version.
         arraysize: Default fetch size.
+        read_ahead_count: Rows that execute() reads ahead, to fetch them without a thread.
 
     Returns:
         AsyncConnection instance.
@@ -398,6 +405,7 @@ async def async_connect(
         read_only=read_only,
         as_dict=as_dict,
         arraysize=arraysize,
+        read_ahead_count=read_ahead_count,
     )
 
     await conn._connect()

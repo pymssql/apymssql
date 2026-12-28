@@ -188,12 +188,33 @@ Executing a statement, or `commit()` and `rollback()`, drops the unread rows of 
 previous statement, also those of another cursor. Fetching them then raises
 `OperationalError`.
 
+### Reading Ahead
+
+`execute()` and `nextset()` of an async cursor also read the first rows, by default up to
+101. Fetching these rows needs no thread, which makes small results faster. Set another
+number with `read_ahead_count`, for `async_connect()` or `create_pool()`:
+
+```python
+import apymssql
+
+pool = apymssql.create_pool("localhost", "sa", "password", read_ahead_count=500)
+```
+
+- **More rows** help if you read larger results row by row. To get a whole result without
+  another thread call, the number must be larger than the number of rows.
+- **Fewer rows, or 0 to turn it off,** help if the values are very large, if the server
+  produces rows slowly, or if you often read only the first row of a large result.
+  `execute()` waits for all rows that it reads ahead, and keeps them in memory.
+- **Errors** in rows that were read ahead are raised when you fetch them. But if the
+  connection is lost or `timeout` ends the query while reading ahead, the transaction is
+  lost too, even if you never fetch those rows.
+
 ### Many Async Connections
 
-Every async call needs a thread of asyncio's default executor, which has CPU count + 4
-threads, at most 32. If queries that wait for a lock use all of them, the `commit()` that
-would release the lock cannot run. With more connections than that, set a larger executor
-with `loop.set_default_executor()`, or `SET LOCK_TIMEOUT`.
+Async calls that use the server need a thread of asyncio's default executor, which has CPU
+count + 4 threads, at most 32. If queries that wait for a lock use all of them, the
+`commit()` that would release the lock cannot run. With more connections than that, set a
+larger executor with `loop.set_default_executor()`, or `SET LOCK_TIMEOUT`.
 
 ### Transactions
 
@@ -263,7 +284,10 @@ Create a new synchronous connection.
 
 #### `async_connect(server, user, password, ...)`
 
-Create a new asynchronous connection.
+Create a new asynchronous connection. It takes the parameters of `connect()`, and:
+
+- `read_ahead_count` (int): Rows that `execute()` reads ahead (default: 101). See
+  [Reading Ahead](#reading-ahead).
 
 #### `AsyncConnection` Methods
 
@@ -281,7 +305,7 @@ Create a new asynchronous connection.
 
 #### `create_pool(server, user, password, ...)`
 
-Create a connection pool.
+Create a connection pool. It takes the parameters of `async_connect()`.
 
 **Additional Parameters:**
 - `min_size` (int): Minimum connections (default: 1)

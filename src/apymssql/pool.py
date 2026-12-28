@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
-from apymssql.utils import AwaitableContext
+from apymssql.utils import DEFAULT_READ_AHEAD_COUNT, AwaitableContext
 
 if TYPE_CHECKING:
     from apymssql.aconnection import AsyncConnection
@@ -49,6 +49,7 @@ class ConnectionPool:
         arraysize: int = 1,
         min_size: int = 1,
         max_size: int = 10,
+        read_ahead_count: int = DEFAULT_READ_AHEAD_COUNT,
     ) -> None:
         """
         Initialize connection pool.
@@ -71,6 +72,7 @@ class ConnectionPool:
             arraysize: Default fetch size.
             min_size: Minimum connections.
             max_size: Maximum connections.
+            read_ahead_count: Rows that execute() reads ahead.
         """
         self._conn_params = {
             "server": server,
@@ -88,6 +90,7 @@ class ConnectionPool:
             "read_only": read_only,
             "as_dict": as_dict,
             "arraysize": arraysize,
+            "read_ahead_count": read_ahead_count,
         }
 
         self._min_size = min_size

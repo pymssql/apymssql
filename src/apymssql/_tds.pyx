@@ -774,9 +774,16 @@ cdef class TDSConnection:
             return self._fetch_row(row_format)
 
     def fetch_rows(self, int row_format = ROW_FORMAT_TUPLE, size = None,
-                   request = None) -> list:
-        """Fetch up to size rows from result set, or all remaining rows."""
-        cdef list rows = []
+                   request = None, list rows = None) -> list:
+        """
+        Fetch up to size rows from result set, or all remaining rows.
+
+        They are added to rows, if given. After an error it has the rows before the error.
+        """
+        if rows is None:
+            rows = []
+        if size is not None:
+            size += len(rows)
 
         with self.lock:
             self._check_request(request)

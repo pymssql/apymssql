@@ -9,6 +9,10 @@ from typing import Any
 from apymssql.exceptions import InterfaceError, ProgrammingError
 from apymssql.types import EncryptionLevel, NoParams, TDSVersion
 
+# Enough for a page of 100 rows, because the end is only noticed when a row is missing.
+# More rows gain less than 5%, and delay execute() when a large result is not needed.
+DEFAULT_READ_AHEAD_COUNT = 101
+
 
 _TDS_VERSIONS = {
     "7.0": TDSVersion.V7_0,

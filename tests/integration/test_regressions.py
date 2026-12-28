@@ -2,13 +2,16 @@
 
 import asyncio
 import datetime
+import gc
 import re
 import time
+import weakref
 from decimal import Decimal
 
 import pytest
 
 import apymssql
+from apymssql.aconnection import AsyncConnection
 
 
 @pytest.fixture
@@ -24,14 +27,22 @@ def params(pytestconfig):
     }
 
 
-@pytest.fixture(params=["sync", "async"])
+ASYNC_OPTIONS = {
+    "async": {},
+    "async-0": {"read_ahead_count": 0},
+    "async-1": {"read_ahead_count": 1},
+    "async-all": {"read_ahead_count": 10**9},
+}
+
+
+@pytest.fixture(params=["sync", *ASYNC_OPTIONS])
 async def run(request, params):
     """Call cursor methods the same way for a sync and an async connection."""
     if request.param == "sync":
         conn = apymssql.connect(**params)
         cursor = conn.cursor()
     else:
-        conn = await apymssql.async_connect(**params)
+        conn = await apymssql.async_connect(**params, **ASYNC_OPTIONS[request.param])
         cursor = await conn.cursor()
 
     async def call(name, *args, target=cursor):
@@ -319,6 +330,127 @@ async def test_cancelled_fetch_does_not_skip_rows(params):
             await cursor.fetchone()
         await cursor.execute("SELECT 1")
         assert await cursor.fetchall() == [(1,)]
+
+
+# Reading ahead
+
+@pytest.fixture
+def threads(monkeypatch):
+    """Count the calls that go to a worker thread."""
+    calls = []
+    run_in_thread = AsyncConnection._run
+
+    async def count(tds, function, *args):
+        calls.append(function)
+        return await run_in_thread(tds, function, *args)
+
+    monkeypatch.setattr(AsyncConnection, "_run", staticmethod(count))
+    return calls
+
+
+NUMBERS = "SELECT n FROM (VALUES (1), (2), (3), (4)) AS t (n)"
+
+
+@pytest.mark.parametrize("count, calls", [(0, 6), (3, 3), (4, 2), (5, 1)])
+async def test_rows_read_ahead_need_no_thread(params, threads, count, calls):
+    async with await apymssql.async_connect(**params, read_ahead_count=count) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute(NUMBERS)
+        assert [row async for row in cursor] == [(1,), (2,), (3,), (4,)]
+        assert len(threads) == calls
+
+
+async def test_pool_reads_ahead(params, threads):
+    async with apymssql.create_pool(**params, read_ahead_count=2) as pool:
+        async with pool.acquire() as conn, conn.cursor() as cursor:
+            await cursor.execute(NUMBERS)
+            assert await cursor.fetchmany(2) == [(1,), (2,)]
+            assert len(threads) == 1
+
+
+async def test_negative_read_ahead_count(params):
+    with pytest.raises(ValueError, match="read_ahead_count"):
+        await apymssql.async_connect(**params, read_ahead_count=-1)
+
+
+async def test_error_comes_after_the_rows_before_it(run):
+    sql = "SELECT 6 / n FROM (VALUES (3), (2), (0), (1)) AS t (n); SELECT 'next'"
+    await run("execute", sql)
+    assert await run("fetchone") == (2,)
+    assert await run("fetchmany", 1) == [(3,)]
+    with pytest.raises(apymssql.OperationalError, match="zero"):
+        await run("fetchone")
+    assert await run("fetchone") is None
+
+    await run("execute", sql)
+    with pytest.raises(apymssql.OperationalError, match="zero"):
+        await run("nextset")
+
+    await run("execute", "SELECT 1")
+    assert await run("fetchall") == [(1,)]
+
+
+async def test_rows_read_ahead_are_dropped(params):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute(NUMBERS)
+        assert await cursor.fetchone() == (1,)
+        await conn.commit()
+        with pytest.raises(apymssql.OperationalError, match="newer statement"):
+            await cursor.fetchone()
+
+        await cursor.execute(NUMBERS)
+        await conn.close()
+        with pytest.raises(apymssql.InterfaceError):
+            await cursor.fetchone()
+
+
+async def test_rows_read_ahead_and_a_lost_connection(params):
+    admin = apymssql.connect(**params, autocommit=True)
+    try:
+        conn = await apymssql.async_connect(**params)
+        cursor = await conn.cursor()
+        other = await conn.cursor()
+        await cursor.execute("SELECT @@SPID FROM (VALUES (1), (2)) AS t (n)")
+        admin.cursor().execute(f"KILL {(await cursor.fetchone())[0]}")
+        with pytest.raises(apymssql.OperationalError):
+            await other.execute("SELECT 1")
+        with pytest.raises(apymssql.InterfaceError, match="closed"):
+            await cursor.fetchone()
+        await conn.close()
+    finally:
+        admin.close()
+
+
+@pytest.mark.parametrize("fetch", [None, "fetchall", "nextset"])
+async def test_error_does_not_keep_the_connection(params, fetch):
+    conn = await apymssql.async_connect(**params)
+    cursor = await conn.cursor()
+    await cursor.execute("SELECT 6 / n FROM (VALUES (1), (0)) AS t (n)")
+    if fetch:
+        try:
+            await getattr(cursor, fetch)()
+        except apymssql.OperationalError:
+            pass
+    alive = weakref.ref(conn)
+    gc.disable()  # Reference counting alone must free it, and so close it
+    try:
+        del conn, cursor
+        assert alive() is None
+    finally:
+        gc.enable()
+
+
+async def test_cancelled_call_does_not_run_later(params):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        tds = conn._tds_conn
+        request = tds.request
+        with tds.lock:  # The call waits for it in its thread
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(cursor.execute("SELECT 1"), 0.1)
+        await asyncio.sleep(0.1)
+        assert tds.request == request
 
 
 # Pool
