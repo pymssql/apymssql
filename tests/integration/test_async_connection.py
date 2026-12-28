@@ -2,6 +2,9 @@
 Integration tests for asynchronous connection.
 """
 
+import asyncio
+import time
+
 import pytest
 
 # Test connection parameters
@@ -26,6 +29,26 @@ async def async_conn():
     )
     yield conn
     await conn.close()
+
+
+@pytest.fixture
+async def async_conns():
+    """Create several async connections for testing."""
+    import apymssql
+
+    conns = [
+        await apymssql.async_connect(
+            server=MSSQL_HOST,
+            port=MSSQL_PORT,
+            user=MSSQL_USER,
+            password=MSSQL_PASSWORD,
+            database=MSSQL_DATABASE,
+        )
+        for _ in range(5)
+    ]
+    yield conns
+    for conn in conns:
+        await conn.close()
 
 
 class TestAsyncConnection:
@@ -98,3 +121,45 @@ class TestAsyncConnection:
             rows.append(row)
 
         assert len(rows) == 3
+
+    @pytest.mark.asyncio
+    async def test_async_parallel_waits(self, async_conns):
+        """Test that queries run in parallel and do not stop the event loop."""
+        async def wait(conn):
+            cursor = await conn.cursor()
+            await cursor.execute("WAITFOR DELAY '00:00:00.500'")
+
+        start = time.perf_counter()
+        queries = asyncio.gather(*[wait(conn) for conn in async_conns])
+        await asyncio.sleep(0.1)
+        slept = time.perf_counter() - start
+        await queries
+        elapsed = time.perf_counter() - start
+
+        assert slept < 0.4
+        assert elapsed < 1.5  # 2.5 s one after another
+
+    @pytest.mark.asyncio
+    async def test_async_connections_are_independent(self, async_conns):
+        """Test rows and errors of connections that run at the same time."""
+        import apymssql
+
+        async def query(index, conn):
+            cursor = await conn.cursor()
+            for _ in range(20):
+                await cursor.execute(
+                    "SELECT number + %d FROM master..spt_values "
+                    "WHERE type = 'P' AND number < 1000 ORDER BY number",
+                    (index * 10000,),
+                )
+                rows = await cursor.fetchall()
+                assert rows == [(index * 10000 + number,) for number in range(1000)]
+
+                await cursor.execute(f"""
+                    SELECT CASE WHEN number < 1500 THEN 0 ELSE CAST('bad{index}' AS INT) END
+                    FROM master..spt_values WHERE type = 'P' ORDER BY number
+                """)
+                with pytest.raises(apymssql.OperationalError, match=f"'bad{index}'"):
+                    await cursor.fetchall()
+
+        await asyncio.gather(*[query(*item) for item in enumerate(async_conns)])

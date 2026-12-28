@@ -175,7 +175,10 @@ class Cursor:
             raise OperationalError("No query executed")
 
         row_format = ROW_FORMAT_DICT if self._as_dict else ROW_FORMAT_TUPLE
-        row = tds.fetch_row(row_format)
+        try:
+            row = tds.fetch_row(row_format)
+        except Exception as e:
+            raise OperationalError(f"Fetch failed: {e}")
 
         if row is None:
             self._rowcount = tds.rows_affected
@@ -304,10 +307,13 @@ class Cursor:
         """
         tds = self._check_connection()
 
-        if tds.next_result():
-            self._description = tds.get_column_descriptions()
-            self._rownumber = 0
-            return True
+        try:
+            if tds.next_result():
+                self._description = tds.get_column_descriptions()
+                self._rownumber = 0
+                return True
+        except Exception as e:
+            raise OperationalError(f"Failed to move to the next result set: {e}")
 
         return None
 

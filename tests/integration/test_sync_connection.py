@@ -98,6 +98,27 @@ class TestSyncConnection:
         rows3 = cursor.fetchmany(10)
         assert len(rows3) == 4  # 10 - 3 - 3 = 4
 
+    @pytest.mark.parametrize("fetch", [
+        lambda cursor: list(iter(cursor.fetchone, None)),
+        lambda cursor: cursor.fetchmany(2000),
+        lambda cursor: cursor.fetchall(),
+    ], ids=["fetchone", "fetchmany", "fetchall"])
+    def test_error_in_later_row(self, sync_conn, fetch):
+        """Test that an error after the first rows is raised."""
+        import apymssql
+
+        cursor = sync_conn.cursor()
+        cursor.execute("""
+            SELECT CASE WHEN number < 1500 THEN number ELSE CAST('bad' AS INT) END
+            FROM master..spt_values WHERE type = 'P' ORDER BY number
+        """)
+        with pytest.raises(apymssql.OperationalError, match="'bad'"):
+            fetch(cursor)
+
+        # The connection can be used again
+        cursor.execute("SELECT 1")
+        assert cursor.fetchall() == [(1,)]
+
     def test_as_dict(self):
         """Test dict result format."""
         import apymssql

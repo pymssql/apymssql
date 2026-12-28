@@ -4,7 +4,7 @@ Cython declarations for FreeTDS/db-lib API.
 This file defines the C structures and functions we use from FreeTDS.
 """
 
-cdef extern from "sybfront.h":
+cdef extern from "sybfront.h" nogil:
     # Basic types
     ctypedef unsigned char BYTE
     ctypedef int RETCODE
@@ -64,6 +64,8 @@ cdef extern from "sybfront.h":
     DBPROCESS *dbopen(LOGINREC *login, const char *server)
     RETCODE dbclose(DBPROCESS *dbproc)
     RETCODE dbcancel(DBPROCESS *dbproc)
+    void dbsetuserdata(DBPROCESS *dbproc, BYTE *ptr)
+    BYTE *dbgetuserdata(DBPROCESS *dbproc)
     
     # Query execution
     RETCODE dbcmd(DBPROCESS *dbproc, const char *cmd)
@@ -221,6 +223,10 @@ cdef extern from "sybdb.h":
     int SYBDECIMAL
     int SYBNUMERIC
     int SYBMSDATETIMEOFFSET
+
+    # Error numbers
+    int SYBERPND
+    int SYBESMSG
 
 
 # Select file descriptor for async

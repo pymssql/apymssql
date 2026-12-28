@@ -91,6 +91,31 @@ class TestDataTypes:
         assert row[0] == datetime.date(2024, 1, 15)
         assert isinstance(row[1], datetime.datetime)
 
+    def test_datetime_precision(self, sync_conn):
+        """Test that date and time values keep the hour, fractions and time zone."""
+        from datetime import date, datetime, time, timedelta, timezone
+
+        cursor = sync_conn.cursor()
+        cursor.execute("""
+            SELECT
+                CAST('2024-02-29T15:04:05.997' AS DATETIME),
+                CAST('2024-02-29T15:04:05.1234567' AS DATETIME2),
+                CAST('2024-02-29T15:04:00' AS SMALLDATETIME),
+                CAST('0001-01-01' AS DATE),
+                CAST('15:04:05.1234567' AS TIME),
+                CAST('2024-02-29T15:04:05.1234567-05:30' AS DATETIMEOFFSET)
+        """)
+
+        assert cursor.fetchone() == (
+            datetime(2024, 2, 29, 15, 4, 5, 997000),
+            datetime(2024, 2, 29, 15, 4, 5, 123456),
+            datetime(2024, 2, 29, 15, 4),
+            date(1, 1, 1),
+            time(15, 4, 5, 123456),
+            datetime(2024, 2, 29, 15, 4, 5, 123456,
+                     timezone(-timedelta(hours=5, minutes=30))),
+        )
+
     def test_binary_type(self, sync_conn):
         """Test binary type."""
         cursor = sync_conn.cursor()
@@ -107,6 +132,18 @@ class TestDataTypes:
 
         assert row[0] is None
         assert row[1] == 1
+
+    def test_empty_values(self, sync_conn):
+        """Test that empty strings and binary values are not NULL."""
+        cursor = sync_conn.cursor()
+        cursor.execute("""
+            SELECT
+                CAST('' AS VARCHAR(5)), CAST('' AS NVARCHAR(MAX)), CAST('' AS TEXT),
+                CAST(0x AS VARBINARY(5)), CAST(0x AS VARBINARY(MAX)), CAST(0x AS IMAGE),
+                CAST(NULL AS VARCHAR(5)), CAST(NULL AS VARBINARY(MAX))
+        """)
+
+        assert cursor.fetchone() == ("", "", "", b"", b"", b"", None, None)
 
     def test_decimal_type(self, sync_conn):
         """Test DECIMAL type."""

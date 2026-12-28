@@ -4,9 +4,10 @@ Asynchronous Cursor implementation for apymssql.
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any, AsyncIterator, Sequence
 
-from apymssql._tds import ROW_FORMAT_DICT, ROW_FORMAT_TUPLE
+from apymssql._tds import ROW_FORMAT_DICT, ROW_FORMAT_TUPLE, TDSConnection
 from apymssql.exceptions import (
     ColumnsWithoutNamesError,
     InterfaceError,
@@ -79,6 +80,34 @@ class AsyncCursor:
             raise InterfaceError("Cursor is closed")
         return self._connection
 
+    # The blocking work of the methods below. It runs in a worker thread and holds the
+    # lock, because the task may be cancelled and the connection used again meanwhile.
+
+    @staticmethod
+    def _execute(
+        tds: TDSConnection, query: bytes, abandoned: threading.Event,
+    ) -> tuple[list[tuple], int]:
+        """Execute a query; return the column descriptions and the row count."""
+        with tds.lock:
+            tds.execute_sql(query, abandoned)
+            return tds.get_column_descriptions(), tds.rows_affected
+
+    @staticmethod
+    def _fetch_rows(
+        tds: TDSConnection, row_format: int, size: int | None,
+    ) -> tuple[list[tuple | dict], int | None]:
+        """Fetch rows; return them and, after the last row, the row count."""
+        with tds.lock:
+            rows = tds.fetch_rows(row_format, size)
+            finished = size is None or len(rows) < size
+            return rows, tds.rows_affected if finished else None
+
+    @staticmethod
+    def _next_result(tds: TDSConnection) -> list[tuple] | None:
+        """Move to the next result set; return its descriptions or None."""
+        with tds.lock:
+            return tds.get_column_descriptions() if tds.next_result() else None
+
     async def execute(
         self,
         operation: str,
@@ -98,6 +127,7 @@ class AsyncCursor:
 
         conn = self._check_connection()
         tds = await conn._get_tds_connection()
+        abandoned = threading.Event()
 
         self._description = None
         self._rownumber = 0
@@ -108,10 +138,9 @@ class AsyncCursor:
 
             # Run sync execute in thread pool
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, tds.execute_sql, query)
-
-            self._description = tds.get_column_descriptions()
-            self._rowcount = tds.rows_affected
+            self._description, self._rowcount = await loop.run_in_executor(
+                None, self._execute, tds, query, abandoned,
+            )
 
             if self._as_dict and self._description:
                 columns_without_names = [
@@ -121,6 +150,10 @@ class AsyncCursor:
                 if columns_without_names:
                     raise ColumnsWithoutNamesError(columns_without_names)
 
+        except asyncio.CancelledError:
+            # The thread goes on; the next statement waits for it and drops its results
+            abandoned.set()
+            raise
         except Exception as e:
             if isinstance(e, (InterfaceError, ColumnsWithoutNamesError)):
                 raise
@@ -160,6 +193,11 @@ class AsyncCursor:
         Returns:
             Row as tuple or dict, or None.
         """
+        rows = await self._fetch(1)
+        return rows[0] if rows else None
+
+    async def _fetch(self, size: int | None) -> list[tuple | dict]:
+        """Fetch up to size rows, or all remaining rows, in one executor call."""
         import asyncio
 
         conn = self._check_connection()
@@ -172,14 +210,18 @@ class AsyncCursor:
 
         # Run sync fetch in thread pool
         loop = asyncio.get_running_loop()
-        row = await loop.run_in_executor(None, tds.fetch_row, row_format)
+        try:
+            rows, rowcount = await loop.run_in_executor(
+                None, self._fetch_rows, tds, row_format, size,
+            )
+        except Exception as e:
+            raise OperationalError(f"Fetch failed: {e}")
 
-        if row is None:
-            self._rowcount = tds.rows_affected
-            return None
+        if rowcount is not None:
+            self._rowcount = rowcount
 
-        self._rownumber += 1
-        return row
+        self._rownumber += len(rows)
+        return rows
 
     async def fetchmany(
         self,
@@ -199,14 +241,7 @@ class AsyncCursor:
         else:
             self._arraysize = size
 
-        rows = []
-        for _ in range(size):
-            row = await self.fetchone()
-            if row is None:
-                break
-            rows.append(row)
-
-        return rows
+        return await self._fetch(size)
 
     async def fetchall(self) -> list[tuple | dict]:
         """
@@ -215,14 +250,7 @@ class AsyncCursor:
         Returns:
             List of rows.
         """
-        rows = []
-        while True:
-            row = await self.fetchone()
-            if row is None:
-                break
-            rows.append(row)
-
-        return rows
+        return await self._fetch(None)
 
     def close(self) -> None:
         """Close the cursor."""
@@ -284,11 +312,19 @@ class AsyncCursor:
 
     async def nextset(self) -> bool | None:
         """Move to next result set."""
+        import asyncio
+
         conn = self._check_connection()
         tds = await conn._get_tds_connection()
 
-        if tds.next_result():
-            self._description = tds.get_column_descriptions()
+        loop = asyncio.get_running_loop()
+        try:
+            description = await loop.run_in_executor(None, self._next_result, tds)
+        except Exception as e:
+            raise OperationalError(f"Failed to move to the next result set: {e}")
+
+        if description is not None:
+            self._description = description
             self._rownumber = 0
             return True
 

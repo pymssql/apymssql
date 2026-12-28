@@ -9,8 +9,10 @@ This module provides the core TDS connection functionality.
 
 import datetime
 import decimal
+import threading
 import uuid
 from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_set
 from libc.stdio cimport snprintf
 from libc.string cimport strncpy
 
@@ -21,15 +23,21 @@ from apymssql._tds cimport (
     SYBCHAR, SYBVARCHAR, SYBINT1, SYBINT2, SYBINT4, SYBINT8,
     SYBFLT8, SYBREAL, SYBBIT, SYBDATETIME, SYBDATETIME4,
     SYBDECIMAL, SYBNUMERIC, SYBTEXT, SYBIMAGE, SYBBINARY, SYBVARBINARY,
+    SYBMSDATETIMEOFFSET, SYBERPND, SYBESMSG, DBDATEREC2,
     dbinit, dbexit, dblogin, dbloginfree, dbopen, dbclose, dbcancel,
     dbcmd, dbsqlexec, dbsqlsend, dbsqlok, dbiordesc,
     dbresults, dbnextrow, dbnumcols, dbcolname, dbcoltype, dbcollen,
-    dbdatlen, dbdata, dbcount, dbconvert,
+    dbdatlen, dbdata, dbcount, dbconvert, dbanydatecrack,
+    dbsetuserdata, dbgetuserdata,
     dbsetlogintime, dbsettime, dbtds,
     dberrhandle, dbmsghandle, EHANDLEFUNC, MHANDLEFUNC,
     DBSETLUSER, DBSETLPWD, DBSETLAPP, DBSETLCHARSET, DBSETLDBNAME,
     DBSETLENCRYPT, DBSETLVERSION, DBSETLREADONLY,
 )
+
+cdef extern from "pythread.h" nogil:
+    # Does not need the GIL, but cpython.pythread declares it without nogil
+    void *PyThread_tss_get(Py_tss_t *key)
 
 # Compile-time constants
 DEF MAX_MSG_SIZE = 8192
@@ -61,6 +69,7 @@ cdef int SQLVARBINARY = SYBVARBINARY
 cdef int SQLDATE = 40
 cdef int SQLTIME = 41
 cdef int SQLDATETIME2 = 42
+cdef int SQLDATETIMEOFFSET = SYBMSDATETIMEOFFSET
 
 # Encryption levels
 ENCRYPTION_DEFAULT = 0
@@ -82,60 +91,70 @@ ROW_FORMAT_TUPLE = 1
 ROW_FORMAT_DICT = 2
 
 
-# Error handling globals
-cdef int _last_msg_no = 0
-cdef int _last_msg_severity = 0
-cdef int _last_msg_state = 0
-cdef int _last_msg_line = 0
-cdef char *_last_msg_str = NULL
-cdef char *_last_msg_srv = NULL
-cdef char *_last_msg_proc = NULL
+# Error handling
+#
+# db-lib calls the handlers from the thread that made the db-lib call, and that
+# thread does not hold the GIL. So the handlers must not use Python objects, and
+# each connection has its own ErrorState, stored in the user data of its DBPROCESS.
+cdef struct ErrorState:
+    int number
+    int severity
+    int state
+    int line
+    char message[MAX_MSG_SIZE]
+    char server[MAX_MSG_SIZE]
+    char procedure[MAX_MSG_SIZE]
+
+# ErrorState of the connection that the current thread is opening: until dbopen()
+# returns, the DBPROCESS has no user data.
+cdef Py_tss_t *_login_error = NULL
+
+# The last error that was raised, of any connection, for get_last_error()
+cdef tuple _last_error = (0, 0, 0, 0, "", "", "")
 
 
-cdef void _init_msg_buffers():
-    """Initialize message buffers."""
-    global _last_msg_str, _last_msg_srv, _last_msg_proc
-    if _last_msg_str == NULL:
-        _last_msg_str = <char *>PyMem_Malloc(MAX_MSG_SIZE)
-        if _last_msg_str != NULL:
-            _last_msg_str[0] = 0
-    if _last_msg_srv == NULL:
-        _last_msg_srv = <char *>PyMem_Malloc(MAX_MSG_SIZE)
-        if _last_msg_srv != NULL:
-            _last_msg_srv[0] = 0
-    if _last_msg_proc == NULL:
-        _last_msg_proc = <char *>PyMem_Malloc(MAX_MSG_SIZE)
-        if _last_msg_proc != NULL:
-            _last_msg_proc[0] = 0
+cdef ErrorState *_find_error_state(DBPROCESS *dbproc) noexcept nogil:
+    """Find where to store an error of dbproc; NULL if no connection uses it."""
+    cdef ErrorState *error = NULL
+    if dbproc != NULL:
+        error = <ErrorState *>dbgetuserdata(dbproc)
+    if error == NULL:
+        error = <ErrorState *>PyThread_tss_get(_login_error)
+    return error
 
 
 cdef int err_handler(DBPROCESS *dbproc, int severity, int dberr, int oserr,
                      char *dberrstr, char *oserrstr) noexcept nogil:
     """Error handler for db-lib."""
-    global _last_msg_no, _last_msg_severity, _last_msg_state, _last_msg_line
-    global _last_msg_str
-
+    cdef ErrorState *error = _find_error_state(dbproc)
     cdef char *err_str
+
+    if error == NULL:
+        return INT_CANCEL
+
+    # An error of the server says more than the db-lib error that follows it. The
+    # severities of db-lib are lower than those of the server, so do not compare them.
+    if dberr == SYBESMSG or error.severity > 10:
+        return INT_CANCEL
+
     # Use C-style conditional
     if dberrstr != NULL:
         err_str = dberrstr
     else:
         err_str = ""
 
-    if severity > _last_msg_severity:
-        _last_msg_severity = severity
-        _last_msg_no = dberr
-        _last_msg_state = oserr
+    error.severity = severity
+    error.number = dberr
+    error.state = oserr
 
-    if _last_msg_str != NULL:
-        if oserr != DBNOERR and oserr != 0:
-            snprintf(_last_msg_str, MAX_MSG_SIZE,
-                     "DB-Lib error %d, severity %d: %s (OS error: %d)",
-                     dberr, severity, err_str, oserr)
-        else:
-            snprintf(_last_msg_str, MAX_MSG_SIZE,
-                     "DB-Lib error %d, severity %d: %s",
-                     dberr, severity, err_str)
+    if oserr != DBNOERR and oserr != 0:
+        snprintf(error.message, MAX_MSG_SIZE,
+                 "DB-Lib error %d, severity %d: %s (OS error: %d)",
+                 dberr, severity, err_str, oserr)
+    else:
+        snprintf(error.message, MAX_MSG_SIZE,
+                 "DB-Lib error %d, severity %d: %s",
+                 dberr, severity, err_str)
 
     return INT_CANCEL
 
@@ -144,88 +163,86 @@ cdef int msg_handler(DBPROCESS *dbproc, DBINT msgno, int msgstate,
                      int severity, char *msgtext, char *srvname,
                      char *procname, int line) noexcept nogil:
     """Message handler for db-lib (SQL Server messages)."""
-    global _last_msg_no, _last_msg_severity, _last_msg_state, _last_msg_line
-    global _last_msg_str, _last_msg_srv, _last_msg_proc
+    cdef ErrorState *error
 
     # Only store messages with severity >= 6
     if severity < 6:
         return 0
 
-    if severity > _last_msg_severity:
-        _last_msg_severity = severity
-        _last_msg_no = msgno
-        _last_msg_state = msgstate
-        _last_msg_line = line
+    error = _find_error_state(dbproc)
+    if error == NULL:
+        return 0
 
-        if msgtext != NULL and _last_msg_str != NULL:
-            strncpy(_last_msg_str, msgtext, MAX_MSG_SIZE - 1)
-            _last_msg_str[MAX_MSG_SIZE - 1] = 0
-        if srvname != NULL and _last_msg_srv != NULL:
-            strncpy(_last_msg_srv, srvname, MAX_MSG_SIZE - 1)
-            _last_msg_srv[MAX_MSG_SIZE - 1] = 0
-        if procname != NULL and _last_msg_proc != NULL:
-            strncpy(_last_msg_proc, procname, MAX_MSG_SIZE - 1)
-            _last_msg_proc[MAX_MSG_SIZE - 1] = 0
+    if severity > error.severity:
+        error.severity = severity
+        error.number = msgno
+        error.state = msgstate
+        error.line = line
+
+        if msgtext != NULL:
+            strncpy(error.message, msgtext, MAX_MSG_SIZE - 1)
+            error.message[MAX_MSG_SIZE - 1] = 0
+        if srvname != NULL:
+            strncpy(error.server, srvname, MAX_MSG_SIZE - 1)
+            error.server[MAX_MSG_SIZE - 1] = 0
+        if procname != NULL:
+            strncpy(error.procedure, procname, MAX_MSG_SIZE - 1)
+            error.procedure[MAX_MSG_SIZE - 1] = 0
 
     return 0
 
 
-cdef void clear_error():
+cdef void clear_error(ErrorState *error):
     """Clear stored error information."""
-    global _last_msg_no, _last_msg_severity, _last_msg_state, _last_msg_line
-    global _last_msg_str, _last_msg_srv, _last_msg_proc
+    error.number = 0
+    error.severity = 0
+    error.state = 0
+    error.line = 0
+    error.message[0] = 0
+    error.server[0] = 0
+    error.procedure[0] = 0
 
-    _last_msg_no = 0
-    _last_msg_severity = 0
-    _last_msg_state = 0
-    _last_msg_line = 0
-    if _last_msg_str != NULL:
-        _last_msg_str[0] = 0
-    if _last_msg_srv != NULL:
-        _last_msg_srv[0] = 0
-    if _last_msg_proc != NULL:
-        _last_msg_proc[0] = 0
+
+cdef tuple take_error(ErrorState *error):
+    """Return the stored error in the format of get_last_error() and clear it."""
+    global _last_error
+
+    _last_error = (
+        error.number,
+        error.severity,
+        error.state,
+        error.line,
+        error.message.decode('utf-8', errors='replace'),
+        error.server.decode('utf-8', errors='replace'),
+        error.procedure.decode('utf-8', errors='replace'),
+    )
+    clear_error(error)
+    return _last_error
 
 
 def get_last_error():
     """Get the last error as a tuple (number, severity, state, line, message, server, procedure)."""
-    cdef str msg = ""
-    cdef str srv = ""
-    cdef str proc = ""
-
-    if _last_msg_str != NULL and _last_msg_str[0] != 0:
-        msg = _last_msg_str.decode('utf-8', errors='replace')
-    if _last_msg_srv != NULL and _last_msg_srv[0] != 0:
-        srv = _last_msg_srv.decode('utf-8', errors='replace')
-    if _last_msg_proc != NULL and _last_msg_proc[0] != 0:
-        proc = _last_msg_proc.decode('utf-8', errors='replace')
-
-    return (
-        _last_msg_no,
-        _last_msg_severity,
-        _last_msg_state,
-        _last_msg_line,
-        msg,
-        srv,
-        proc,
-    )
+    return _last_error
 
 
 def initialize() -> None:
     """Initialize db-lib. Must be called before any other operations."""
-    global _initialized
+    global _initialized, _login_error
 
     if _initialized:
         return
 
-    _init_msg_buffers()
-
-    # Set up error and message handlers
-    dberrhandle(<EHANDLEFUNC>err_handler)
-    dbmsghandle(<MHANDLEFUNC>msg_handler)
+    if _login_error == NULL:
+        _login_error = PyThread_tss_alloc()
+        if _login_error == NULL or PyThread_tss_create(_login_error) != 0:
+            raise MemoryError("Failed to allocate thread-specific storage")
 
     if dbinit() == FAIL:
         raise RuntimeError("Failed to initialize db-lib")
+
+    # Set up error and message handlers; dbinit() resets the error handler
+    dberrhandle(<EHANDLEFUNC>err_handler)
+    dbmsghandle(<MHANDLEFUNC>msg_handler)
 
     _initialized = True
 
@@ -242,9 +259,17 @@ def shutdown() -> None:
 cdef class TDSConnection:
     """
     Low-level connection to SQL Server via FreeTDS.
+
+    The GIL is released during db-lib calls that can wait for the server. A DBPROCESS
+    must not be used by two threads at the same time, so every method holds the lock
+    of the connection. Hold the lock to keep several calls together.
     """
 
     cdef DBPROCESS *dbproc
+    cdef ErrorState *_error
+    cdef readonly object lock
+    cdef object _abandoned
+    cdef int _tds_version
     cdef bint _connected
     cdef object _charset
     cdef int _query_timeout
@@ -254,6 +279,13 @@ cdef class TDSConnection:
         self._connected = False
         self._charset = b'UTF-8'
         self._query_timeout = 0
+        self._tds_version = 0
+        self._abandoned = None
+        self.lock = threading.RLock()
+        self._error = <ErrorState *>PyMem_Malloc(sizeof(ErrorState))
+        if self._error == NULL:
+            raise MemoryError("Failed to allocate error state")
+        clear_error(self._error)
 
     def __init__(self,
                   server: str = "localhost",
@@ -276,9 +308,10 @@ cdef class TDSConnection:
         cdef bytes appname_bytes
         cdef bytes dbname_bytes = b""
         cdef bytes charset_bytes
+        cdef const char *server_cstr
 
         initialize()
-        clear_error()
+        clear_error(self._error)
 
         self._charset = charset.encode('utf-8')
 
@@ -329,23 +362,31 @@ cdef class TDSConnection:
             # Build server string
             server_str = f"{server}:{port}"
             server_bytes = server_str.encode('utf-8')
+            server_cstr = server_bytes
 
             # Connect
-            self.dbproc = dbopen(login, <const char *>server_bytes)
+            PyThread_tss_set(_login_error, self._error)
+            with nogil:
+                self.dbproc = dbopen(login, server_cstr)
+            PyThread_tss_set(_login_error, NULL)
 
             if self.dbproc == NULL:
-                err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = get_last_error()
+                err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = take_error(self._error)
                 raise ConnectionError(
                     f"Failed to connect to {server}:{port}: {err_msg}"
                 )
 
+            dbsetuserdata(self.dbproc, <BYTE *>self._error)
+            self._tds_version = dbtds(self.dbproc)
             self._connected = True
 
         finally:
             dbloginfree(login)
 
     def __dealloc__(self):
-        self.close()
+        # No other thread can use the connection here, so the lock is not needed
+        self._close()
+        PyMem_Free(self._error)
 
     def __enter__(self):
         return self
@@ -361,8 +402,6 @@ cdef class TDSConnection:
     @property
     def tds_version(self) -> tuple | None:
         """Get TDS protocol version as tuple."""
-        cdef int version = dbtds(self.dbproc)
-
         version_map = {
             12: (7, 4),
             11: (7, 3),
@@ -372,19 +411,46 @@ cdef class TDSConnection:
             6: (5, 0),
             4: (4, 2),
         }
-        return version_map.get(version)
+        return version_map.get(self._tds_version)
 
     def close(self) -> None:
         """Close the connection."""
-        if self.dbproc != NULL:
-            dbclose(self.dbproc)
-            self.dbproc = NULL
+        with self.lock:
+            self._close()
+
+    cdef void _close(self):
+        """Close the connection; the caller holds the lock."""
+        cdef DBPROCESS *dbproc = self.dbproc
+
+        self.dbproc = NULL
         self._connected = False
+        self._tds_version = 0
+        if dbproc != NULL:
+            with nogil:
+                dbclose(dbproc)
 
     def cancel(self) -> None:
         """Cancel the current query."""
-        if self.dbproc != NULL:
+        with self.lock:
+            if self.dbproc != NULL:
+                with nogil:
+                    dbcancel(self.dbproc)
+
+    cdef int _check_error(self, int rtc) except -1:
+        """Raise an error if db-lib or the server reported one."""
+        # SQL Server sends messages that are not errors with severity <= 10. An error
+        # in a later row ends the rows normally, so FAIL is not the only sign.
+        if rtc != FAIL and self._error.severity <= 10:
+            return 0
+        if self.dbproc == NULL:
+            raise RuntimeError("Connection is closed")
+
+        err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = take_error(self._error)
+        # Drop the rest of the results, so that the connection can be used again
+        with nogil:
             dbcancel(self.dbproc)
+        clear_error(self._error)
+        raise RuntimeError(err_msg or "Unknown error")
 
     def set_query_timeout(self, timeout: int) -> None:
         """Set query timeout in seconds (0 = no timeout)."""
@@ -393,43 +459,74 @@ cdef class TDSConnection:
         self._query_timeout = timeout
         dbsettime(timeout)
 
-    def execute_sql(self, sql: bytes) -> None:
-        """Execute SQL statement synchronously."""
+    def execute_sql(self, sql: bytes, abandoned=None) -> None:
+        """
+        Execute SQL statement synchronously.
+
+        If the threading.Event abandoned is set later, nobody will read the results,
+        and the next statement drops them.
+        """
         cdef RETCODE rtc
 
-        clear_error()
+        with self.lock:
+            if self._abandoned is not None and self._abandoned.is_set():
+                with nogil:
+                    dbcancel(self.dbproc)
+            self._abandoned = abandoned
 
-        rtc = dbcmd(self.dbproc, <const char *>sql)
-        if rtc != SUCCEED:
-            raise RuntimeError("Failed to set SQL command")
+            clear_error(self._error)
 
-        rtc = dbsqlexec(self.dbproc)
-        if rtc != SUCCEED:
-            err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = get_last_error()
-            raise RuntimeError(f"SQL execution failed: {err_msg}")
+            rtc = dbcmd(self.dbproc, <const char *>sql)
+            if rtc != SUCCEED:
+                raise RuntimeError("Failed to set SQL command")
+
+            with nogil:
+                rtc = dbsqlexec(self.dbproc)
+            if rtc != SUCCEED:
+                err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = take_error(self._error)
+                raise RuntimeError(f"SQL execution failed: {err_msg}")
 
     def has_results(self) -> bool:
         """Check if there are results available."""
-        return dbresults(self.dbproc) == SUCCEED
+        cdef RETCODE rtc
+
+        with self.lock:
+            # An error before the first row, if dbsqlexec() found results after it
+            self._check_error(SUCCEED)
+            clear_error(self._error)
+            with nogil:
+                rtc = dbresults(self.dbproc)
+            # Not an error of the query: the current result set has unread rows
+            if rtc == FAIL and self._error.number == SYBERPND:
+                clear_error(self._error)
+                return False
+            self._check_error(rtc)
+            return rtc == SUCCEED
 
     def num_columns(self) -> int:
         """Get number of columns in result set."""
-        return dbnumcols(self.dbproc)
+        with self.lock:
+            return dbnumcols(self.dbproc)
 
     def get_column_name(self, int col) -> str:
         """Get column name."""
-        cdef char *name = dbcolname(self.dbproc, col)
-        if name != NULL and name[0] != 0:
-            return name.decode('utf-8')
-        return ""
+        cdef char *name
+
+        with self.lock:
+            name = dbcolname(self.dbproc, col)
+            if name != NULL and name[0] != 0:
+                return name.decode('utf-8')
+            return ""
 
     def get_column_type(self, int col) -> int:
         """Get column type."""
-        return dbcoltype(self.dbproc, col)
+        with self.lock:
+            return dbcoltype(self.dbproc, col)
 
     def get_column_len(self, int col) -> int:
         """Get column max length."""
-        return dbcollen(self.dbproc, col)
+        with self.lock:
+            return dbcollen(self.dbproc, col)
 
     cdef object _convert_value(self, BYTE *data, int dbtype, int length):
         """Convert database value to Python object."""
@@ -441,8 +538,10 @@ cdef class TDSConnection:
         cdef long long llval
         cdef short sval
         cdef unsigned char ucval
+        cdef DBDATEREC2 di
 
-        if data == NULL or length == 0:
+        # Only NULL has no data; an empty value has length 0
+        if data == NULL:
             return None
 
         # Boolean
@@ -486,72 +585,22 @@ cdef class TDSConnection:
                     pass
             return None
 
-        # Date/time types - convert to string first, then parse
-        if dbtype == SQLDATE or dbtype == SQLTIME or dbtype == SQLDATETIME2 or dbtype == SQLDATETIME:
-            converted_len = dbconvert(
-                self.dbproc, dbtype, data, -1,
-                SYBCHAR, <BYTE *>buf, NUMERIC_BUF_SIZE
-            )
-            if converted_len > 0:
-                date_str = buf[:converted_len].decode('utf-8').strip()
-                try:
-                    # Try various date formats
-                    # Format from FreeTDS: "Jan 15 2024 12:00:00:AM" or "YYYY-MM-DD HH:MM:SS"
-                    import datetime as dt_module
-
-                    if dbtype == SQLDATE:
-                        # Try YYYY-MM-DD format first
-                        if len(date_str) >= 10 and date_str[4] == '-':
-                            return dt_module.datetime.strptime(date_str[:10], "%Y-%m-%d").date()
-                        # Try "Mon DD YYYY" format (FreeTDS default)
-                        # e.g., "Jan 15 2024 12:00:00:AM"
-                        parts = date_str.split()
-                        if len(parts) >= 3:
-                            month_str = parts[0]
-                            day_str = parts[1].rstrip(',')
-                            year_str = parts[2]
-                            return dt_module.datetime.strptime(
-                                f"{month_str} {day_str} {year_str}", "%b %d %Y"
-                            ).date()
-                    elif dbtype == SQLTIME:
-                        # Parse time
-                        return dt_module.datetime.strptime(date_str.split(".")[0], "%H:%M:%S").time()
-                    else:
-                        # Parse datetime
-                        parts = date_str.split()
-                        if len(parts) >= 4:
-                            # Format: "Jan 15 2024 12:00:00:AM"
-                            month_str = parts[0]
-                            day_str = parts[1].rstrip(',')
-                            year_str = parts[2]
-                            time_str = parts[3]
-                            ampm = parts[4] if len(parts) > 4 else ""
-
-                            # Parse date
-                            d = dt_module.datetime.strptime(f"{month_str} {day_str} {year_str}", "%b %d %Y")
-
-                            # Parse time
-                            time_parts = time_str.split(":")
-                            hour = int(time_parts[0]) if len(time_parts) > 0 else 0
-                            minute = int(time_parts[1]) if len(time_parts) > 1 else 0
-                            second = int(time_parts[2].rstrip("APM")) if len(time_parts) > 2 else 0
-
-                            # Handle AM/PM
-                            if ampm == "PM" and hour < 12:
-                                hour += 12
-                            elif ampm == "AM" and hour == 12:
-                                hour = 0
-
-                            return d.replace(hour=hour, minute=minute, second=second)
-
-                        # Try standard format
-                        if "." in date_str:
-                            date_str = date_str.split(".")[0]
-                        return dt_module.datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    # If parsing fails, return as string
-                    return date_str
-            return None
+        # Date/time types
+        if (dbtype == SQLDATE or dbtype == SQLTIME or dbtype == SQLDATETIME2
+                or dbtype == SQLDATETIME or dbtype == SQLDATETIM4
+                or dbtype == SQLDATETIMEOFFSET):
+            if dbanydatecrack(self.dbproc, &di, dbtype, data) != SUCCEED:
+                raise RuntimeError(f"Failed to convert date/time value of type {dbtype}")
+            if dbtype == SQLDATE:
+                return datetime.date(di.year, di.month, di.day)
+            # Python has microseconds, SQL Server up to 100 ns: drop the last digit
+            if dbtype == SQLTIME:
+                return datetime.time(di.hour, di.minute, di.second, di.nanosecond // 1000)
+            tz = None
+            if dbtype == SQLDATETIMEOFFSET:
+                tz = datetime.timezone(datetime.timedelta(minutes=di.tzone))
+            return datetime.datetime(di.year, di.month, di.day, di.hour, di.minute,
+                                     di.second, di.nanosecond // 1000, tz)
 
         # Character types
         if dbtype == SQLCHAR or dbtype == SQLVARCHAR or dbtype == SQLTEXT:
@@ -577,6 +626,23 @@ cdef class TDSConnection:
 
     def fetch_row(self, int row_format = ROW_FORMAT_TUPLE):
         """Fetch next row from result set."""
+        with self.lock:
+            return self._fetch_row(row_format)
+
+    def fetch_rows(self, int row_format = ROW_FORMAT_TUPLE, size = None) -> list:
+        """Fetch up to size rows from result set, or all remaining rows."""
+        cdef list rows = []
+
+        with self.lock:
+            while size is None or len(rows) < size:
+                row = self._fetch_row(row_format)
+                if row is None:
+                    break
+                rows.append(row)
+        return rows
+
+    cdef object _fetch_row(self, int row_format):
+        """Fetch next row from result set; the caller holds the lock."""
         cdef int rtc
         cdef int num_cols
         cdef int col
@@ -587,9 +653,11 @@ cdef class TDSConnection:
         cdef dict row_dict
         cdef str col_name
 
-        rtc = dbnextrow(self.dbproc)
+        with nogil:
+            rtc = dbnextrow(self.dbproc)
 
         if rtc == NO_MORE_ROWS or rtc == FAIL:
+            self._check_error(rtc)
             return None
 
         num_cols = dbnumcols(self.dbproc)
@@ -617,11 +685,12 @@ cdef class TDSConnection:
     @property
     def rows_affected(self) -> int:
         """Number of rows affected by last query."""
-        return dbcount(self.dbproc)
+        with self.lock:
+            return dbcount(self.dbproc)
 
     def next_result(self) -> bool:
         """Move to next result set."""
-        return dbresults(self.dbproc) == SUCCEED
+        return self.has_results()
 
     def get_column_descriptions(self) -> list:
         """Get column descriptions for DB-API cursor.description."""
@@ -630,31 +699,32 @@ cdef class TDSConnection:
         cdef int dbtype
         cdef int max_len
 
-        if not self.has_results():
-            return []
+        with self.lock:
+            if not self.has_results():
+                return []
 
-        num_cols = dbnumcols(self.dbproc)
-        descriptions = []
+            num_cols = dbnumcols(self.dbproc)
+            descriptions = []
 
-        for col in range(1, num_cols + 1):
-            col_name = self.get_column_name(col)
-            dbtype = dbcoltype(self.dbproc, col)
-            max_len = dbcollen(self.dbproc, col)
+            for col in range(1, num_cols + 1):
+                col_name = self.get_column_name(col)
+                dbtype = dbcoltype(self.dbproc, col)
+                max_len = dbcollen(self.dbproc, col)
 
-            # Map SQL Server type to DB-API type code
-            type_code = self._map_type_to_api(dbtype)
+                # Map SQL Server type to DB-API type code
+                type_code = self._map_type_to_api(dbtype)
 
-            descriptions.append((
-                col_name,
-                type_code,
-                None,  # display_size
-                max_len,
-                None,  # precision
-                None,  # scale
-                None,  # null_ok
-            ))
+                descriptions.append((
+                    col_name,
+                    type_code,
+                    None,  # display_size
+                    max_len,
+                    None,  # precision
+                    None,  # scale
+                    None,  # null_ok
+                ))
 
-        return descriptions
+            return descriptions
 
     cdef int _map_type_to_api(self, int dbtype):
         """Map SQL Server type to DB-API type code."""

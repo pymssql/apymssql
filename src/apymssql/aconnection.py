@@ -112,13 +112,6 @@ class AsyncConnection:
                 self._create_tds_connection,
             )
 
-            if self._timeout > 0:
-                self._tds_conn.set_query_timeout(self._timeout)
-
-            # Start transaction if not autocommit
-            if not self._autocommit:
-                self._tds_conn.execute_sql(b"BEGIN TRAN")
-
             self._connected = True
 
         except Exception as e:
@@ -129,7 +122,7 @@ class AsyncConnection:
 
     def _create_tds_connection(self) -> TDSConnection:
         """Create TDS connection (blocking, run in executor)."""
-        return TDSConnection(
+        tds = TDSConnection(
             server=self._server,
             port=self._port,
             user=self._user,
@@ -142,6 +135,40 @@ class AsyncConnection:
             encryption=self._encryption,
             read_only=self._read_only,
         )
+
+        if self._timeout > 0:
+            tds.set_query_timeout(self._timeout)
+
+        # Start transaction if not autocommit
+        if not self._autocommit:
+            tds.execute_sql(b"BEGIN TRAN")
+
+        return tds
+
+    @staticmethod
+    def _restart_transaction(tds: TDSConnection, sql: bytes) -> None:
+        """End the transaction with sql and start a new one (blocking, run in executor)."""
+        with tds.lock:
+            tds.execute_sql(sql)
+            tds.execute_sql(b"BEGIN TRAN")
+
+    def _set_autocommit(self, tds: TDSConnection, status: bool) -> None:
+        """Change the autocommit mode (blocking, run in executor)."""
+        with tds.lock:
+            tds.execute_sql(b"ROLLBACK TRAN" if status else b"BEGIN TRAN")
+            self._autocommit = status
+
+    @staticmethod
+    def _close_tds_connection(tds: TDSConnection, rollback: bool) -> None:
+        """Close TDS connection (blocking, run in executor)."""
+        with tds.lock:
+            if rollback:
+                try:
+                    tds.execute_sql(b"ROLLBACK TRAN")
+                except Exception:
+                    pass
+
+            tds.close()
 
     @property
     def connected(self) -> bool:
@@ -210,8 +237,8 @@ class AsyncConnection:
         tds = await self._get_tds_connection()
 
         try:
-            tds.execute_sql(b"COMMIT TRAN")
-            tds.execute_sql(b"BEGIN TRAN")
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self._restart_transaction, tds, b"COMMIT TRAN")
         except Exception as e:
             raise OperationalError(f"Failed to commit: {e}")
 
@@ -223,25 +250,24 @@ class AsyncConnection:
         tds = await self._get_tds_connection()
 
         try:
-            tds.execute_sql(b"ROLLBACK TRAN")
-            tds.execute_sql(b"BEGIN TRAN")
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self._restart_transaction, tds, b"ROLLBACK TRAN")
         except Exception as e:
             if "no corresponding BEGIN TRANSACTION" not in str(e):
                 raise OperationalError(f"Failed to rollback: {e}")
 
     async def close(self) -> None:
         """Close the connection."""
-        if self._tds_conn is not None:
-            if not self._autocommit:
-                try:
-                    self._tds_conn.execute_sql(b"ROLLBACK TRAN")
-                except Exception:
-                    pass
-
-            self._tds_conn.close()
-            self._tds_conn = None
-
+        tds = self._tds_conn
+        self._tds_conn = None
         self._connected = False
+
+        if tds is not None:
+            # Waits for a thread that still uses the connection after a cancelled task
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                None, self._close_tds_connection, tds, not self._autocommit,
+            )
 
     async def autocommit(self, status: bool) -> None:
         """
@@ -255,12 +281,8 @@ class AsyncConnection:
 
         tds = await self._get_tds_connection()
 
-        if status:
-            tds.execute_sql(b"ROLLBACK TRAN")
-        else:
-            tds.execute_sql(b"BEGIN TRAN")
-
-        self._autocommit = status
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._set_autocommit, tds, status)
 
     async def __aenter__(self) -> AsyncConnection:
         """Async context manager entry."""
@@ -277,11 +299,9 @@ class AsyncConnection:
 
     def __del__(self) -> None:
         """Destructor."""
-        if self._tds_conn is not None:
-            try:
-                self._tds_conn.close()
-            except Exception:
-                pass
+        # Do not close it here: after a cancelled task a thread may still use it, and
+        # waiting would stop the event loop. It closes when nothing refers to it.
+        self._tds_conn = None
 
 
 async def async_connect(
