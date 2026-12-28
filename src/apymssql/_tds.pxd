@@ -53,7 +53,7 @@ cdef extern from "sybfront.h" nogil:
     RETCODE DBSETLAPP(LOGINREC *login, const char *appname)
     RETCODE DBSETLCHARSET(LOGINREC *login, const char *charset)
     RETCODE DBSETLDBNAME(LOGINREC *login, const char *dbname)
-    RETCODE DBSETLENCRYPT(LOGINREC *login, int encrypt)
+    RETCODE DBSETLENCRYPTION(LOGINREC *login, const char *encryption)
     RETCODE DBSETLVERSION(LOGINREC *login, int version)
     RETCODE DBSETLREADONLY(LOGINREC *login, int readonly)
     
@@ -66,6 +66,7 @@ cdef extern from "sybfront.h" nogil:
     RETCODE dbcancel(DBPROCESS *dbproc)
     void dbsetuserdata(DBPROCESS *dbproc, BYTE *ptr)
     BYTE *dbgetuserdata(DBPROCESS *dbproc)
+    BYTE dbdead(DBPROCESS *dbproc)
     
     # Query execution
     RETCODE dbcmd(DBPROCESS *dbproc, const char *cmd)
@@ -94,7 +95,7 @@ cdef extern from "sybfront.h" nogil:
                    DBINT varlen, BYTE *varaddr)
     
     # RPC / Stored procedures
-    RETCODE dbrpcinit(DBPROCESS *dbproc, const char *rpcname, int options)
+    RETCODE dbrpcinit(DBPROCESS *dbproc, const char *rpcname, DBSMALLINT options)
     RETCODE dbrpcparam(DBPROCESS *dbproc, const char *paramname,
                        int status, int type, DBINT maxlen,
                        DBINT datalen, BYTE *value)
@@ -103,6 +104,9 @@ cdef extern from "sybfront.h" nogil:
     # Timeout
     RETCODE dbsetlogintime(int seconds)
     RETCODE dbsettime(int seconds)
+    int DBSETTIME
+    RETCODE dbsetopt(DBPROCESS *dbproc, int option, const char *char_param, int int_param)
+    RETCODE dbclropt(DBPROCESS *dbproc, int option, const char *param)
     
     # TDS version
     int dbtds(DBPROCESS *dbproc)
@@ -201,6 +205,15 @@ cdef extern from "sybdb.h":
     int DBTDS_7_2
     int DBTDS_7_3
     int DBTDS_7_4
+
+    # Versions for DBSETLVERSION; not the same numbers as DBTDS_*
+    int DBVERSION_42
+    int DBVERSION_100
+    int DBVERSION_70
+    int DBVERSION_71
+    int DBVERSION_72
+    int DBVERSION_73
+    int DBVERSION_74
     
     # Type constants
     int SYBCHAR

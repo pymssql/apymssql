@@ -45,7 +45,7 @@ def test_single_int(val):
 def test_single_bytes(val):
     res = format_query(
         'SELECT * FROM empl WHERE name = %s', (val, ))
-    assert res == b"SELECT * FROM empl WHERE name = '%s'" % val
+    assert res == b"SELECT * FROM empl WHERE name = 0x" + val.hex().encode()
 
 
 @pytest.mark.parametrize('val', ('', 'John Doe'))
@@ -71,7 +71,7 @@ def test_param_quote():
     res = format_query(
         'SELECT * FROM empl WHERE name = %s',
         b"John's Doe")
-    assert res == b"SELECT * FROM empl WHERE name = 'John''s Doe'"
+    assert res == b"SELECT * FROM empl WHERE name = 0x4a6f686e277320446f65"
 
     res = format_query(
         'SELECT * FROM empl WHERE name = %s',
@@ -110,7 +110,7 @@ def test_keyed_tuple_param():
     res = format_query(
         'SELECT * FROM employees WHERE id IN %(emp_ids)d',
         {'emp_ids': (b'13', b'31')})
-    assert res == b"SELECT * FROM employees WHERE id IN ('13','31')"
+    assert res == b"SELECT * FROM employees WHERE id IN (0x3133,0x3331)"
     res = format_query(
         'SELECT * FROM employees WHERE id IN %(emp_ids)d',
         {'emp_ids': ('13', '31')})
@@ -132,7 +132,7 @@ def test_tuple_with_in():
     res = format_query(
         'SELECT * FROM empl WHERE id IN %s',
         ((b'foo', b'bar'),))
-    assert res == b"SELECT * FROM empl WHERE id IN ('foo','bar')"
+    assert res == b"SELECT * FROM empl WHERE id IN (0x666f6f,0x626172)"
 
     res = format_query(
         'SELECT * FROM empl WHERE id IN %s',
@@ -143,7 +143,7 @@ def test_tuple_with_in():
     res = format_query(
         'SELECT * FROM empl WHERE id IN %s',
         ((b'foo',),))
-    assert res == b"SELECT * FROM empl WHERE id IN ('foo')"
+    assert res == b"SELECT * FROM empl WHERE id IN (0x666f6f)"
 
     res = format_query(
         'SELECT * FROM empl WHERE id IN %s',
@@ -155,7 +155,7 @@ def test_percent_in_param():
     res = format_query(
         'SELECT * FROM empl WHERE name LIKE %s',
         b'J%')
-    assert res == b"SELECT * FROM empl WHERE name LIKE 'J%'"
+    assert res == b"SELECT * FROM empl WHERE name LIKE 0x4a25"
 
     res = format_query(
         'SELECT * FROM empl WHERE name LIKE %s',
@@ -167,7 +167,7 @@ def test_single_dict_params():
     res = format_query(
         'SELECT * FROM cust WHERE salesrep = %(name)s',
         {'name': b'John Doe'})
-    assert res == b"SELECT * FROM cust WHERE salesrep = 'John Doe'"
+    assert res == b"SELECT * FROM cust WHERE salesrep = 0x4a6f686e20446f65"
 
     res = format_query(
         'SELECT * FROM cust WHERE salesrep = %(name)s',
@@ -179,7 +179,7 @@ def test_weird_key_names_dict_params():
     res = format_query(
         'SELECT * FROM cust WHERE salesrep = %(n %s ##ame)s',
         {'n %s ##ame': b'John Doe'})
-    assert res == b"SELECT * FROM cust WHERE salesrep = 'John Doe'"
+    assert res == b"SELECT * FROM cust WHERE salesrep = 0x4a6f686e20446f65"
 
     res = format_query(
         'SELECT * FROM cust WHERE salesrep = %(n %s ##ame)s',
@@ -194,8 +194,8 @@ def test_multi_dict_params():
         'OR supervisor = %(name)s',
         {'name': b'John Doe', 'city': b'Nowhere'})
     assert (res == b"SELECT * FROM empl "
-                   b"WHERE (name = 'John Doe' AND city = 'Nowhere') "
-                   b"OR supervisor = 'John Doe'")
+                   b"WHERE (name = 0x4a6f686e20446f65 AND city = 0x4e6f7768657265) "
+                   b"OR supervisor = 0x4a6f686e20446f65")
 
     res = format_query(
         'SELECT * FROM empl '
@@ -213,7 +213,7 @@ def test_single_and_tuple():
         'WHERE salesrep = %s AND id IN %s',
         (b'John Doe', (1, 2, 3)))
     assert (res == b"SELECT * FROM cust "
-             b"WHERE salesrep = 'John Doe' AND id IN (1,2,3)")
+             b"WHERE salesrep = 0x4a6f686e20446f65 AND id IN (1,2,3)")
 
     res = format_query(
         'SELECT * FROM cust '

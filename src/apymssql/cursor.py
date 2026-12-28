@@ -47,6 +47,9 @@ class Cursor:
         self._description: list[tuple] | None = None
         self._rownumber = 0
         self._rowcount = -1
+        self._request: int | None = None  # Statement that the results belong to
+        self._finished = True  # No rows left in the current result set
+        self._no_more_sets = True
 
     @property
     def connection(self) -> Connection:
@@ -110,14 +113,16 @@ class Cursor:
         self._description = None
         self._rownumber = 0
         self._rowcount = -1
+        self._finished = self._no_more_sets = True
 
         try:
             query = format_query(operation, params)
-            tds.execute_sql(query)
+            self._request = tds.execute_sql(query)
 
             # Get column descriptions
             self._description = tds.get_column_descriptions()
             self._rowcount = tds.rows_affected
+            self._finished = self._no_more_sets = not self._description
 
             # Check for columns without names if as_dict
             if self._as_dict and self._description:
@@ -150,15 +155,17 @@ class Cursor:
         Returns:
             self for method chaining.
         """
-        tds = self._check_connection()
+        self._check_connection()
 
         self._description = None
-        self._rowcount = 0
+        self._rowcount = total = 0
 
         for params in seq_of_params:
             self.execute(operation, params)
-            if self._rowcount >= 0:
-                self._rowcount += self._rowcount
+            # -1 means unknown, which makes the sum unknown too
+            total = -1 if total < 0 or self._rowcount < 0 else total + self._rowcount
+
+        self._rowcount = total
 
         return self
 
@@ -173,15 +180,18 @@ class Cursor:
 
         if self._description is None:
             raise OperationalError("No query executed")
+        if self._finished:
+            return None
 
         row_format = ROW_FORMAT_DICT if self._as_dict else ROW_FORMAT_TUPLE
         try:
-            row = tds.fetch_row(row_format)
+            row = tds.fetch_row(row_format, self._request)
         except Exception as e:
             raise OperationalError(f"Fetch failed: {e}")
 
         if row is None:
             self._rowcount = tds.rows_affected
+            self._finished = True
             return None
 
         self._rownumber += 1
@@ -300,21 +310,28 @@ class Cursor:
 
     def nextset(self) -> bool | None:
         """
-        Move to the next result set.
+        Move to the next result set and drop the unread rows of the current one.
+
+        Results without columns, such as the row count of an INSERT, are skipped.
 
         Returns:
             True if more results, None if no more results.
         """
         tds = self._check_connection()
+        if self._no_more_sets:
+            return None
 
         try:
-            if tds.next_result():
+            if tds.next_result(self._request):
                 self._description = tds.get_column_descriptions()
+                self._rowcount = tds.rows_affected
                 self._rownumber = 0
+                self._finished = False
                 return True
         except Exception as e:
             raise OperationalError(f"Failed to move to the next result set: {e}")
 
+        self._finished = self._no_more_sets = True
         return None
 
 

@@ -61,7 +61,7 @@ class DBType(IntEnum):
 class TDSVersion(IntEnum):
     """TDS protocol versions."""
     V4_2 = 4
-    V5_0 = 6
+    V5_0 = 7
     V7_0 = 8
     V7_1 = 9
     V7_2 = 10

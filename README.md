@@ -113,7 +113,7 @@ import apymssql
 
 async def main():
     async with await apymssql.async_connect("localhost", "sa", "password") as conn:
-        async with await conn.cursor() as cursor:
+        async with conn.cursor() as cursor:
             await cursor.execute("SELECT 1 AS value")
             row = await cursor.fetchone()
             print(row)  # {'value': 1} or (1,)
@@ -144,13 +144,19 @@ async def main():
         print(rows)
         
         # Or acquire connection explicitly
-        async with pool.connection() as conn:
-            async with await conn.cursor() as cursor:
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cursor:
                 await cursor.execute("SELECT 1")
                 print(await cursor.fetchone())
 
 asyncio.run(main())
 ```
+
+- `pool.execute()`, `fetchone()`, `fetchall()` and `fetchval()` commit when they succeed.
+- With a connection from `pool.acquire()`, call `await conn.commit()` yourself. Releasing
+  the connection rolls back changes that were not committed.
+- The next user gets a released connection in the state of a new one. Temporary tables
+  and `SET` options are gone.
 
 ### Parameterized Queries
 
@@ -173,6 +179,21 @@ users = cursor.fetchall()
 
 conn.close()
 ```
+
+`bytes` and `bytearray` are sent as binary values. For text columns, pass `str`.
+
+### Several Statements on One Connection
+
+Executing a statement, or `commit()` and `rollback()`, drops the unread rows of the
+previous statement, also those of another cursor. Fetching them then raises
+`OperationalError`.
+
+### Many Async Connections
+
+Every async call needs a thread of asyncio's default executor, which has CPU count + 4
+threads, at most 32. If queries that wait for a lock use all of them, the `commit()` that
+would release the lock cannot run. With more connections than that, set a larger executor
+with `loop.set_default_executor()`, or `SET LOCK_TIMEOUT`.
 
 ### Transactions
 
@@ -210,12 +231,15 @@ Create a new synchronous connection.
 - `password` (str | None): Password
 - `database` (str): Database name
 - `charset` (str): Character set (default: "UTF-8")
-- `timeout` (int): Query timeout in seconds
-- `login_timeout` (int): Login timeout (default: 60)
+- `timeout` (int): Query timeout in seconds (default: 0, no timeout)
+- `login_timeout` (int): Login timeout (default: 60). FreeTDS has only one for the whole
+  process, so connections opened at the same time should use the same value.
 - `autocommit` (bool): Enable autocommit (default: False)
 - `as_dict` (bool): Return rows as dicts (default: False)
 - `tds_version` (str): TDS version ("7.0" to "7.4")
-- `encryption` (str): Encryption level ("off", "request", "require")
+- `encryption` (str): Encryption level ("off", "request", "require"). "require" fails
+  if the server cannot encrypt. It checks the certificate only if `freetds.conf` sets a
+  `ca file`.
 - `read_only` (bool): Read-only intent (default: False)
 
 #### `Connection` Methods
@@ -243,7 +267,7 @@ Create a new asynchronous connection.
 
 #### `AsyncConnection` Methods
 
-- `cursor()`: Create async cursor (awaitable)
+- `cursor()`: Create async cursor (awaitable, or with `async with`)
 - `commit()`: Commit transaction (awaitable)
 - `rollback()`: Rollback transaction (awaitable)
 - `close()`: Close connection (awaitable)
@@ -265,13 +289,13 @@ Create a connection pool.
 
 #### `ConnectionPool` Methods
 
-- `acquire()`: Acquire connection (awaitable)
+- `acquire()`: Acquire connection (awaitable, or with `async with`)
 - `release(conn)`: Release connection (awaitable)
 - `connection()`: Context manager for acquiring/releasing
-- `execute(sql, params)`: Execute and fetch all (awaitable)
-- `fetchone(sql, params)`: Execute and fetch one (awaitable)
-- `fetchall(sql, params)`: Execute and fetch all (awaitable)
-- `fetchval(sql, params, column)`: Execute and get single value (awaitable)
+- `execute(sql, params)`: Execute, fetch all and commit (awaitable)
+- `fetchone(sql, params)`: Execute, fetch one and commit (awaitable)
+- `fetchall(sql, params)`: Execute, fetch all and commit (awaitable)
+- `fetchval(sql, params, column)`: Execute, get single value and commit (awaitable)
 - `close()`: Close all connections (awaitable)
 
 ## Exceptions

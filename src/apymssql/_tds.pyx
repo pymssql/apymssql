@@ -13,31 +13,41 @@ import threading
 import uuid
 from cpython.mem cimport PyMem_Malloc, PyMem_Free
 from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_set
+from libc.errno cimport EAGAIN, EINTR, errno
 from libc.stdio cimport snprintf
 from libc.string cimport strncpy
 
 from apymssql._tds cimport (
     DBINT, DBPROCESS, LOGINREC, RETCODE, BYTE,
-    SUCCEED, FAIL, NO_MORE_ROWS,
+    SUCCEED, FAIL, NO_MORE_ROWS, NO_MORE_RESULTS,
     INT_CANCEL, DBNOERR,
     SYBCHAR, SYBVARCHAR, SYBINT1, SYBINT2, SYBINT4, SYBINT8,
-    SYBFLT8, SYBREAL, SYBBIT, SYBDATETIME, SYBDATETIME4,
+    SYBFLT8, SYBREAL, SYBBIT, SYBDATETIME, SYBDATETIME4, SYBMONEY, SYBMONEY4,
     SYBDECIMAL, SYBNUMERIC, SYBTEXT, SYBIMAGE, SYBBINARY, SYBVARBINARY,
-    SYBMSDATETIMEOFFSET, SYBERPND, SYBESMSG, DBDATEREC2,
-    dbinit, dbexit, dblogin, dbloginfree, dbopen, dbclose, dbcancel,
+    SYBMSDATETIMEOFFSET, SYBESMSG, DBDATEREC2,
+    dbinit, dbexit, dblogin, dbloginfree, dbopen, dbclose, dbcancel, dbdead,
+    dbversion, dbrpcinit, dbrpcsend,
     dbcmd, dbsqlexec, dbsqlsend, dbsqlok, dbiordesc,
     dbresults, dbnextrow, dbnumcols, dbcolname, dbcoltype, dbcollen,
     dbdatlen, dbdata, dbcount, dbconvert, dbanydatecrack,
     dbsetuserdata, dbgetuserdata,
-    dbsetlogintime, dbsettime, dbtds,
+    dbsetlogintime, dbsetopt, dbclropt, DBSETTIME, dbtds,
     dberrhandle, dbmsghandle, EHANDLEFUNC, MHANDLEFUNC,
     DBSETLUSER, DBSETLPWD, DBSETLAPP, DBSETLCHARSET, DBSETLDBNAME,
-    DBSETLENCRYPT, DBSETLVERSION, DBSETLREADONLY,
+    DBSETLENCRYPTION, DBSETLVERSION, DBSETLREADONLY,
+    DBTDS_4_2, DBTDS_5_0, DBTDS_7_0, DBTDS_7_1, DBTDS_7_2, DBTDS_7_3, DBTDS_7_4,
+    DBVERSION_42, DBVERSION_100, DBVERSION_70, DBVERSION_71, DBVERSION_72, DBVERSION_73,
+    DBVERSION_74,
 )
 
 cdef extern from "pythread.h" nogil:
     # Does not need the GIL, but cpython.pythread declares it without nogil
     void *PyThread_tss_get(Py_tss_t *key)
+
+cdef extern from "sys/socket.h" nogil:
+    int MSG_PEEK
+    int MSG_DONTWAIT
+    ssize_t recv(int fd, void *buf, size_t size, int flags)
 
 # Compile-time constants
 DEF MAX_MSG_SIZE = 8192
@@ -45,6 +55,8 @@ DEF NUMERIC_BUF_SIZE = 45
 
 # Module state
 cdef bint _initialized = False
+cdef int _open_connections = 0  # dbexit() would free them
+cdef int _default_query_timeout = 0
 
 # SQL Server type constants (runtime, from .pxd)
 cdef int SQLCHAR = SYBCHAR
@@ -58,6 +70,8 @@ cdef int SQLREAL = SYBREAL
 cdef int SQLBIT = SYBBIT
 cdef int SQLDATETIME = SYBDATETIME
 cdef int SQLDATETIM4 = SYBDATETIME4
+cdef int SQLMONEY = SYBMONEY
+cdef int SQLMONEY4 = SYBMONEY4
 cdef int SQLDECIMAL = SYBDECIMAL
 cdef int SQLNUMERIC = SYBNUMERIC
 cdef int SQLTEXT = SYBTEXT
@@ -77,14 +91,39 @@ ENCRYPTION_OFF = 1
 ENCRYPTION_REQUEST = 2
 ENCRYPTION_REQUIRE = 3
 
+_ENCRYPTION_NAMES = {
+    ENCRYPTION_OFF: b"off",
+    ENCRYPTION_REQUEST: b"request",
+    ENCRYPTION_REQUIRE: b"require",
+}
+
 # TDS versions
-TDS_4_2 = 4
-TDS_5_0 = 6
-TDS_7_0 = 8
-TDS_7_1 = 9
-TDS_7_2 = 10
-TDS_7_3 = 11
-TDS_7_4 = 12
+TDS_4_2 = DBTDS_4_2
+TDS_5_0 = DBTDS_5_0
+TDS_7_0 = DBTDS_7_0
+TDS_7_1 = DBTDS_7_1
+TDS_7_2 = DBTDS_7_2
+TDS_7_3 = DBTDS_7_3
+TDS_7_4 = DBTDS_7_4
+
+# FreeTDS has other numbers for the version that a login asks for
+_LOGIN_VERSIONS = {
+    TDS_4_2: DBVERSION_42,
+    TDS_5_0: DBVERSION_100,
+    TDS_7_0: DBVERSION_70,
+    TDS_7_1: DBVERSION_71,
+    TDS_7_2: DBVERSION_72,
+    TDS_7_3: DBVERSION_73,
+    TDS_7_4: DBVERSION_74,
+}
+
+# db-lib leaves these options off and cuts long values to 4,096 bytes. These are the
+# settings of pymssql, except CURSOR_CLOSE_ON_COMMIT, which ODBC drivers do not set.
+_SESSION_SETTINGS = (
+    b"SET ARITHABORT, CONCAT_NULL_YIELDS_NULL, ANSI_NULLS, ANSI_NULL_DFLT_ON, "
+    b"ANSI_PADDING, ANSI_WARNINGS, QUOTED_IDENTIFIER ON; "
+    b"SET TEXTSIZE 2147483647; "
+)
 
 # Row formats
 ROW_FORMAT_TUPLE = 1
@@ -248,9 +287,15 @@ def initialize() -> None:
 
 
 def shutdown() -> None:
-    """Shutdown db-lib. Call when done with all connections."""
+    """
+    Shutdown db-lib. Call when done with all connections.
+
+    Raises RuntimeError if connections are still open, because db-lib would free them.
+    """
     global _initialized
 
+    if _open_connections:
+        raise RuntimeError(f"{_open_connections} connection(s) are still open")
     if _initialized:
         dbexit()
         _initialized = False
@@ -268,19 +313,17 @@ cdef class TDSConnection:
     cdef DBPROCESS *dbproc
     cdef ErrorState *_error
     cdef readonly object lock
-    cdef object _abandoned
+    cdef readonly int request  # Number of the last statement
+    cdef bint _pending  # The last statement may have unread results
     cdef int _tds_version
-    cdef bint _connected
     cdef object _charset
-    cdef int _query_timeout
 
     def __cinit__(self):
         self.dbproc = NULL
-        self._connected = False
         self._charset = b'UTF-8'
-        self._query_timeout = 0
         self._tds_version = 0
-        self._abandoned = None
+        self.request = 0
+        self._pending = False
         self.lock = threading.RLock()
         self._error = <ErrorState *>PyMem_Malloc(sizeof(ErrorState))
         if self._error == NULL:
@@ -300,6 +343,7 @@ cdef class TDSConnection:
                   encryption: int | None = None,
                   read_only: bool = False):
         """Create a new connection to SQL Server."""
+        global _open_connections
         cdef LOGINREC *login
         cdef RETCODE rtc
         cdef bytes server_bytes
@@ -308,6 +352,7 @@ cdef class TDSConnection:
         cdef bytes appname_bytes
         cdef bytes dbname_bytes = b""
         cdef bytes charset_bytes
+        cdef bytes encryption_bytes
         cdef const char *server_cstr
 
         initialize()
@@ -346,17 +391,25 @@ cdef class TDSConnection:
 
             # Set TDS version
             if tds_version is not None:
-                DBSETLVERSION(login, tds_version)
+                if tds_version not in _LOGIN_VERSIONS:
+                    raise ValueError(f"Unknown TDS version: {tds_version}")
+                if DBSETLVERSION(login, _LOGIN_VERSIONS[tds_version]) != SUCCEED:
+                    raise RuntimeError("FreeTDS does not support this TDS version")
 
             # Set encryption
-            if encryption is not None:
-                DBSETLENCRYPT(login, encryption)
+            if encryption is not None and encryption != ENCRYPTION_DEFAULT:
+                if encryption not in _ENCRYPTION_NAMES:
+                    raise ValueError(f"Unknown encryption level: {encryption}")
+                encryption_bytes = _ENCRYPTION_NAMES[encryption]
+                if DBSETLENCRYPTION(login, <const char *>encryption_bytes) != SUCCEED:
+                    raise RuntimeError("FreeTDS does not support this encryption level")
 
             # Set read-only intent
             if read_only:
                 DBSETLREADONLY(login, 1)
 
-            # Set login timeout
+            # Set login timeout. FreeTDS has only one for the whole process, so a
+            # connection opened at the same time can change it.
             dbsetlogintime(login_timeout)
 
             # Build server string
@@ -366,11 +419,13 @@ cdef class TDSConnection:
 
             # Connect
             PyThread_tss_set(_login_error, self._error)
+            _open_connections += 1
             with nogil:
                 self.dbproc = dbopen(login, server_cstr)
             PyThread_tss_set(_login_error, NULL)
 
             if self.dbproc == NULL:
+                _open_connections -= 1
                 err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = take_error(self._error)
                 raise ConnectionError(
                     f"Failed to connect to {server}:{port}: {err_msg}"
@@ -378,10 +433,13 @@ cdef class TDSConnection:
 
             dbsetuserdata(self.dbproc, <BYTE *>self._error)
             self._tds_version = dbtds(self.dbproc)
-            self._connected = True
 
         finally:
             dbloginfree(login)
+
+        if _default_query_timeout > 0:
+            self.set_query_timeout(_default_query_timeout)
+        self.execute_sql(_SESSION_SETTINGS)
 
     def __dealloc__(self):
         # No other thread can use the connection here, so the lock is not needed
@@ -396,20 +454,39 @@ cdef class TDSConnection:
 
     @property
     def connected(self) -> bool:
-        """Check if connection is open."""
-        return self._connected
+        """Check if connection is open, as far as FreeTDS knows without asking the server."""
+        return self.dbproc != NULL and not dbdead(self.dbproc)
+
+    def is_alive(self) -> bool:
+        """
+        Check if the server has closed the idle connection, without waiting for it.
+
+        Call it only when no other thread uses the connection.
+        """
+        cdef char byte
+        cdef int fd
+        cdef ssize_t received
+
+        with self.lock:
+            if not self.connected:
+                return False
+            fd = dbiordesc(self.dbproc)
+            received = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+            if received < 0:
+                return errno in (EAGAIN, EINTR)  # Nothing to read: normal
+            return received > 0  # 0 is the end of the stream
 
     @property
     def tds_version(self) -> tuple | None:
         """Get TDS protocol version as tuple."""
         version_map = {
-            12: (7, 4),
-            11: (7, 3),
-            10: (7, 2),
-            9: (7, 1),
-            8: (7, 0),
-            6: (5, 0),
-            4: (4, 2),
+            TDS_7_4: (7, 4),
+            TDS_7_3: (7, 3),
+            TDS_7_2: (7, 2),
+            TDS_7_1: (7, 1),
+            TDS_7_0: (7, 0),
+            TDS_5_0: (5, 0),
+            TDS_4_2: (4, 2),
         }
         return version_map.get(self._tds_version)
 
@@ -420,21 +497,22 @@ cdef class TDSConnection:
 
     cdef void _close(self):
         """Close the connection; the caller holds the lock."""
+        global _open_connections
         cdef DBPROCESS *dbproc = self.dbproc
 
         self.dbproc = NULL
-        self._connected = False
         self._tds_version = 0
+        self._pending = False
         if dbproc != NULL:
             with nogil:
                 dbclose(dbproc)
+            _open_connections -= 1
 
     def cancel(self) -> None:
         """Cancel the current query."""
         with self.lock:
             if self.dbproc != NULL:
-                with nogil:
-                    dbcancel(self.dbproc)
+                self._drop_results()
 
     cdef int _check_error(self, int rtc) except -1:
         """Raise an error if db-lib or the server reported one."""
@@ -447,61 +525,119 @@ cdef class TDSConnection:
 
         err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = take_error(self._error)
         # Drop the rest of the results, so that the connection can be used again
-        with nogil:
-            dbcancel(self.dbproc)
+        self._drop_results()
         clear_error(self._error)
         raise RuntimeError(err_msg or "Unknown error")
 
-    def set_query_timeout(self, timeout: int) -> None:
-        """Set query timeout in seconds (0 = no timeout)."""
-        if timeout < 0:
-            raise ValueError("Timeout must be >= 0")
-        self._query_timeout = timeout
-        dbsettime(timeout)
+    cdef void _drop_results(self):
+        """Drop unread results of the last statement; the caller holds the lock."""
+        if self._pending:
+            self._pending = False
+            with nogil:
+                dbcancel(self.dbproc)
 
-    def execute_sql(self, sql: bytes, abandoned=None) -> None:
+    cdef int _start_request(self) except -1:
+        """Prepare the connection for a new statement; the caller holds the lock."""
+        if self.dbproc == NULL:
+            raise RuntimeError("Connection is closed")
+        self._drop_results()
+        self.request += 1
+        clear_error(self._error)
+        return 0
+
+    cdef int _check_request(self, request) except -1:
+        """Check that the results of request can still be read; the caller holds the lock."""
+        if self.dbproc == NULL:
+            raise RuntimeError("Connection is closed")
+        if request is not None and request != self.request:
+            raise RuntimeError("A newer statement on this connection dropped the results")
+        return 0
+
+    cdef int _find_result(self) except -1:
         """
-        Execute SQL statement synchronously.
+        Move to the next result set with columns; return 0 if there is none.
 
-        If the threading.Event abandoned is set later, nobody will read the results,
-        and the next statement drops them.
+        Results without columns, such as the row count of an INSERT, are skipped. The
+        caller holds the lock.
         """
         cdef RETCODE rtc
 
-        with self.lock:
-            if self._abandoned is not None and self._abandoned.is_set():
-                with nogil:
-                    dbcancel(self.dbproc)
-            self._abandoned = abandoned
+        self._check_error(SUCCEED)  # An error that came before the results
+        while True:
+            with nogil:
+                rtc = dbresults(self.dbproc)
+            self._check_error(rtc)
+            if rtc == NO_MORE_RESULTS:
+                self._pending = False
+                return 0
+            if dbnumcols(self.dbproc) > 0:
+                return 1
 
-            clear_error(self._error)
+    def set_query_timeout(self, timeout: int) -> None:
+        """Set query timeout of this connection in seconds (0 = no timeout)."""
+        cdef bytes seconds = str(timeout).encode('ascii')
+        cdef RETCODE rtc
+
+        if timeout < 0:
+            raise ValueError("Timeout must be >= 0")
+        with self.lock:
+            if self.dbproc == NULL:
+                raise RuntimeError("Connection is closed")
+            # Not dbsettime(): it changes all connections of the process
+            if timeout > 0:
+                rtc = dbsetopt(self.dbproc, DBSETTIME, <const char *>seconds, 0)
+            else:
+                rtc = dbclropt(self.dbproc, DBSETTIME, NULL)
+            if rtc != SUCCEED:
+                raise RuntimeError("Failed to set the query timeout")
+
+    def execute_sql(self, sql: bytes) -> int:
+        """
+        Execute SQL and move to the first result set with columns.
+
+        This drops unread results of the previous statement. Returns the number of the
+        request. Pass it when reading the results, to notice that they were dropped.
+        """
+        cdef RETCODE rtc
+
+        if b"\0" in sql:
+            raise ValueError("SQL must not contain zero characters")
+
+        with self.lock:
+            self._start_request()
 
             rtc = dbcmd(self.dbproc, <const char *>sql)
             if rtc != SUCCEED:
                 raise RuntimeError("Failed to set SQL command")
 
+            self._pending = True
             with nogil:
                 rtc = dbsqlexec(self.dbproc)
-            if rtc != SUCCEED:
-                err_no, err_sev, err_state, err_line, err_msg, err_srv, err_proc = take_error(self._error)
-                raise RuntimeError(f"SQL execution failed: {err_msg}")
+            self._check_error(rtc)
+            self._find_result()
+            return self.request
 
-    def has_results(self) -> bool:
-        """Check if there are results available."""
+    def reset(self, sql: bytes = b"") -> None:
+        """
+        Give the session the state of a new one, then execute sql.
+
+        This drops unread results, rolls back the transaction, and removes temporary
+        tables, settings and locks.
+        """
         cdef RETCODE rtc
 
         with self.lock:
-            # An error before the first row, if dbsqlexec() found results after it
-            self._check_error(SUCCEED)
-            clear_error(self._error)
+            self._start_request()
+            self._pending = True
             with nogil:
-                rtc = dbresults(self.dbproc)
-            # Not an error of the query: the current result set has unread rows
-            if rtc == FAIL and self._error.number == SYBERPND:
-                clear_error(self._error)
-                return False
+                rtc = dbrpcinit(self.dbproc, "sp_reset_connection", 0)
+                if rtc == SUCCEED:
+                    rtc = dbrpcsend(self.dbproc)
+                if rtc == SUCCEED:
+                    rtc = dbsqlok(self.dbproc)
             self._check_error(rtc)
-            return rtc == SUCCEED
+            self._find_result()
+            self.execute_sql(_SESSION_SETTINGS + sql)
 
     def num_columns(self) -> int:
         """Get number of columns in result set."""
@@ -570,6 +706,13 @@ cdef class TDSConnection:
             dval = (<double *>data)[0]
             return float(dval)
 
+        # Money: an integer of 1/10000, for MONEY with the high half first
+        if dbtype == SQLMONEY:
+            llval = ((<long long>(<int *>data)[0]) << 32) | (<unsigned int *>data)[1]
+            return decimal.Decimal(f"{llval}E-4")
+        if dbtype == SQLMONEY4:
+            return decimal.Decimal(f"{(<int *>data)[0]}E-4")
+
         # Decimal/Numeric
         if dbtype == SQLDECIMAL or dbtype == SQLNUMERIC:
             converted_len = dbconvert(
@@ -624,16 +767,19 @@ cdef class TDSConnection:
         # Default: return as bytes
         return bytes((<char *>data)[:length])
 
-    def fetch_row(self, int row_format = ROW_FORMAT_TUPLE):
-        """Fetch next row from result set."""
+    def fetch_row(self, int row_format = ROW_FORMAT_TUPLE, request = None):
+        """Fetch next row from result set; request is the result of execute_sql()."""
         with self.lock:
+            self._check_request(request)
             return self._fetch_row(row_format)
 
-    def fetch_rows(self, int row_format = ROW_FORMAT_TUPLE, size = None) -> list:
+    def fetch_rows(self, int row_format = ROW_FORMAT_TUPLE, size = None,
+                   request = None) -> list:
         """Fetch up to size rows from result set, or all remaining rows."""
         cdef list rows = []
 
         with self.lock:
+            self._check_request(request)
             while size is None or len(rows) < size:
                 row = self._fetch_row(row_format)
                 if row is None:
@@ -652,6 +798,9 @@ cdef class TDSConnection:
         cdef list row_list
         cdef dict row_dict
         cdef str col_name
+
+        if not self._pending:
+            return None
 
         with nogil:
             rtc = dbnextrow(self.dbproc)
@@ -688,19 +837,31 @@ cdef class TDSConnection:
         with self.lock:
             return dbcount(self.dbproc)
 
-    def next_result(self) -> bool:
-        """Move to next result set."""
-        return self.has_results()
+    def next_result(self, request = None) -> bool:
+        """Drop the unread rows and move to the next result set with columns."""
+        cdef int rtc
+
+        with self.lock:
+            self._check_request(request)
+            if not self._pending:
+                return False
+            with nogil:
+                while True:
+                    rtc = dbnextrow(self.dbproc)
+                    if rtc == NO_MORE_ROWS or rtc == FAIL:
+                        break
+            self._check_error(rtc)
+            return self._find_result() == 1
 
     def get_column_descriptions(self) -> list:
-        """Get column descriptions for DB-API cursor.description."""
+        """Get column descriptions of the current result set, for cursor.description."""
         cdef int num_cols
         cdef int col
         cdef int dbtype
         cdef int max_len
 
         with self.lock:
-            if not self.has_results():
+            if not self._pending:
                 return []
 
             num_cols = dbnumcols(self.dbproc)
@@ -736,17 +897,20 @@ cdef class TDSConnection:
             return 3  # NUMBER
         if dbtype == SQLBIT or dbtype == SQLREAL or dbtype == SQLFLT8:
             return 3  # NUMBER
-        if dbtype == SQLDATETIME or dbtype == SQLDATETIM4:
+        if (dbtype == SQLDATETIME or dbtype == SQLDATETIM4 or dbtype == SQLDATE
+                or dbtype == SQLTIME or dbtype == SQLDATETIME2
+                or dbtype == SQLDATETIMEOFFSET):
             return 4  # DATETIME
-        if dbtype == SQLDECIMAL or dbtype == SQLNUMERIC:
+        if (dbtype == SQLDECIMAL or dbtype == SQLNUMERIC or dbtype == SQLMONEY
+                or dbtype == SQLMONEY4):
             return 5  # DECIMAL
         return 1  # Default to STRING
 
 
 # Module-level functions for DB-API compatibility
 def get_dbversion() -> str:
-    """Get db-lib version string."""
-    return "FreeTDS via apymssql"
+    """Get the version of FreeTDS."""
+    return dbversion().decode('utf-8', errors='replace')
 
 
 def set_login_timeout(timeout: int) -> None:
@@ -755,5 +919,9 @@ def set_login_timeout(timeout: int) -> None:
 
 
 def set_query_timeout(timeout: int) -> None:
-    """Set default query timeout in seconds."""
-    dbsettime(timeout)
+    """Set default query timeout of new connections in seconds."""
+    global _default_query_timeout
+
+    if timeout < 0:
+        raise ValueError("Timeout must be >= 0")
+    _default_query_timeout = timeout

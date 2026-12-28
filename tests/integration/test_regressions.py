@@ -1,0 +1,450 @@
+"""Regression tests for bugs found after commit f4e44f0."""
+
+import asyncio
+import datetime
+import re
+import time
+from decimal import Decimal
+
+import pytest
+
+import apymssql
+
+
+@pytest.fixture
+def params(pytestconfig):
+    """Connection parameters of the test server."""
+    option = pytestconfig.getoption
+    return {
+        "server": option("apymssql_server"),
+        "port": option("apymssql_port"),
+        "user": option("apymssql_username"),
+        "password": option("apymssql_password"),
+        "database": "tempdb",
+    }
+
+
+@pytest.fixture(params=["sync", "async"])
+async def run(request, params):
+    """Call cursor methods the same way for a sync and an async connection."""
+    if request.param == "sync":
+        conn = apymssql.connect(**params)
+        cursor = conn.cursor()
+    else:
+        conn = await apymssql.async_connect(**params)
+        cursor = await conn.cursor()
+
+    async def call(name, *args, target=cursor):
+        result = getattr(target, name)(*args)
+        return await result if asyncio.iscoroutine(result) else result
+
+    call.conn = conn
+    call.cursor = cursor
+    yield call
+    await call("close", target=conn)
+
+
+def value(params, sql, **options):
+    """Return the first value of a query on a new connection."""
+    conn = apymssql.connect(**{**params, **options})
+    try:
+        cursor = conn.cursor()
+        cursor.execute(sql)
+        return cursor.fetchone()[0]
+    finally:
+        conn.close()
+
+
+# Connections
+
+@pytest.mark.parametrize("encryption, encrypted", [("off", "FALSE"), ("require", "TRUE")])
+def test_encryption(params, encryption, encrypted):
+    sql = "SELECT encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+    assert value(params, sql, encryption=encryption) == encrypted
+
+
+@pytest.mark.parametrize("option", [{"encryption": "required"}, {"tds_version": "4.2"}])
+async def test_unknown_option_is_an_error(params, option):
+    with pytest.raises(apymssql.InterfaceError):
+        apymssql.connect(**params, **option)
+    with pytest.raises(apymssql.InterfaceError):
+        await apymssql.async_connect(**params, **option)
+
+
+@pytest.mark.parametrize("version", ["7.1", "7.2", "7.3", "7.4"])
+def test_tds_version(params, version):
+    conn = apymssql.connect(**params, tds_version=version)
+    try:
+        assert conn.tds_version == tuple(map(int, version.split(".")))
+    finally:
+        conn.close()
+
+
+def test_session_settings(params):
+    assert value(params, "SELECT @@TEXTSIZE") == 2147483647
+    assert value(params, "SELECT REPLICATE(CAST('x' AS VARCHAR(MAX)), 100000)") == "x" * 100000
+    # ANSI_WARNINGS, ANSI_PADDING, ANSI_NULLS, QUOTED_IDENTIFIER, ANSI_NULL_DFLT_ON,
+    # CONCAT_NULL_YIELDS_NULL
+    options = 8 | 16 | 32 | 256 | 1024 | 4096
+    assert value(params, "SELECT @@OPTIONS") & options == options
+
+
+async def test_closed_async_connection_stays_closed(params):
+    conn = await apymssql.async_connect(**params)
+    cursor = await conn.cursor()
+    await conn.close()
+    with pytest.raises(apymssql.InterfaceError):
+        await cursor.execute("SELECT 1")
+    assert not conn.connected
+
+
+async def test_async_with_uses_the_open_connection(params):
+    conn = await apymssql.async_connect(**params)
+    cursor = await conn.cursor()
+    await cursor.execute("SELECT @@SPID")
+    session = await cursor.fetchone()
+    async with conn:
+        await cursor.execute("SELECT @@SPID")
+        assert await cursor.fetchone() == session
+
+
+def test_dbversion():
+    assert re.search(r"\d+\.\d+", apymssql.get_dbversion())
+
+
+def test_shutdown_keeps_open_connections(params):
+    from apymssql import _tds
+
+    conn = apymssql.connect(**params)
+    try:
+        with pytest.raises(RuntimeError):
+            _tds.shutdown()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1")
+        assert cursor.fetchall() == [(1,)]
+    finally:
+        conn.close()
+
+
+def test_query_timeout_of_one_connection(params):
+    patient = apymssql.connect(**params)
+    hasty = apymssql.connect(**params, timeout=1)
+    try:
+        cursor = patient.cursor()
+        cursor.execute("WAITFOR DELAY '00:00:02'; SELECT 1")
+        assert cursor.fetchall() == [(1,)]
+        start = time.perf_counter()
+        with pytest.raises(apymssql.OperationalError):
+            hasty.cursor().execute("WAITFOR DELAY '00:00:05'")
+        assert time.perf_counter() - start < 4
+    finally:
+        patient.close()
+        hasty.close()
+
+
+async def test_close_while_connecting(params):
+    conn = apymssql.AsyncConnection(**params)
+    query = asyncio.create_task((await conn.cursor()).execute("SELECT 1"))
+    await asyncio.sleep(0)
+    await conn.close()
+    with pytest.raises(apymssql.InterfaceError):
+        await query
+    assert not conn.connected
+
+
+async def test_context_manager_of_a_closed_or_lost_connection(params):
+    admin = apymssql.connect(**params, autocommit=True)
+    try:
+        with apymssql.connect(**params) as conn:
+            conn.close()
+        async with await apymssql.async_connect(**params) as conn:
+            await conn.close()
+
+        with pytest.raises(KeyError):
+            with apymssql.connect(**params) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT @@SPID")
+                admin.cursor().execute(f"KILL {cursor.fetchone()[0]}")
+                raise KeyError
+        with pytest.raises(KeyError):
+            async with await apymssql.async_connect(**params) as conn:
+                cursor = await conn.cursor()
+                await cursor.execute("SELECT @@SPID")
+                admin.cursor().execute(f"KILL {(await cursor.fetchone())[0]}")
+                raise KeyError
+    finally:
+        admin.close()
+
+
+# Transactions
+
+async def test_new_transaction_after_an_error_ended_the_old_one(run):
+    async def fail():
+        with pytest.raises(apymssql.OperationalError):
+            await run("execute", "SELECT CAST('x' AS INT)")
+
+    async def count():
+        await run("execute", "SELECT @@TRANCOUNT")
+        return (await run("fetchone"))[0]
+
+    await fail()
+    await run("rollback", target=run.conn)
+    assert await count() == 1
+
+    await fail()
+    with pytest.raises(apymssql.OperationalError):  # The work is lost
+        await run("commit", target=run.conn)
+    assert await count() == 1
+
+    await fail()
+    await run("autocommit", True, target=run.conn)
+    assert await count() == 0
+
+
+# Queries
+
+@pytest.mark.parametrize("data", [b"\x00\xff\x01A", b"", b"it's", bytearray(b"\x80\x00"), memoryview(b"\xff")])
+async def test_binary_parameter(run, data):
+    await run("execute", "SELECT CAST(%s AS VARBINARY(10))", (data,))
+    assert await run("fetchone") == (bytes(data),)
+    await run("execute", "SELECT CAST(%(data)s AS VARBINARY(10))", {"data": data})
+    assert await run("fetchone") == (bytes(data),)
+
+
+async def test_zero_character_does_not_cut_the_statement(run):
+    with pytest.raises(apymssql.OperationalError, match="zero"):
+        await run("execute", "SELECT 1 --\0\nWHERE 1 = 0")
+
+
+async def test_money(run):
+    await run("execute", """
+        SELECT CAST(1.5 AS MONEY), CAST(-922337203685477.5808 AS MONEY),
+               CAST(922337203685477.5807 AS MONEY), CAST(-0.0001 AS SMALLMONEY),
+               CAST(214748.3647 AS SMALLMONEY), CAST(NULL AS MONEY)
+    """)
+    row = await run("fetchone")
+    assert row == (
+        Decimal("1.5"), Decimal("-922337203685477.5808"), Decimal("922337203685477.5807"),
+        Decimal("-0.0001"), Decimal("214748.3647"), None,
+    )
+    assert run.cursor.description[0][1] == apymssql.DECIMAL
+
+
+async def test_execute_drops_unread_rows(run):
+    await run("execute", "SELECT number FROM master..spt_values; SELECT 'second'")
+    await run("fetchone")
+    await run("execute", "SELECT 2")
+    assert await run("fetchall") == [(2,)]
+
+
+async def test_rows_of_a_newer_statement_are_not_mixed_up(run):
+    await run("execute", "SELECT 1 UNION ALL SELECT 2")
+    other = await run("cursor", target=run.conn)
+    await run("execute", "SELECT 'other'", target=other)
+    with pytest.raises(apymssql.OperationalError):
+        await run("fetchone")
+    with pytest.raises(apymssql.OperationalError):
+        await run("nextset")
+    assert await run("fetchall", target=other) == [("other",)]
+
+
+async def test_fetch_after_the_last_row_and_commit(run):
+    await run("execute", "SELECT 1")
+    assert await run("fetchall") == [(1,)]
+    await run("commit", target=run.conn)
+    assert await run("fetchall") == []
+
+
+async def test_first_statement_without_rows(run):
+    await run("execute", "SET NOCOUNT ON; DECLARE @a INT; SET @a = 1; SELECT @a AS a")
+    assert run.cursor.description[0][0] == "a"
+    assert await run("fetchall") == [(1,)]
+    await run("execute", "SELECT 2")
+    assert await run("fetchall") == [(2,)]
+
+
+async def test_error_after_the_first_statement(run):
+    with pytest.raises(apymssql.OperationalError, match="late"):
+        await run("execute", "DECLARE @a INT; SET @a = 1; RAISERROR('late', 16, 1)")
+    await run("execute", "SELECT 1")
+    assert await run("fetchall") == [(1,)]
+
+
+async def test_nextset(run):
+    await run("execute", """
+        SELECT 1 AS a UNION ALL SELECT 2; SELECT 1 AS b WHERE 1 = 0;
+        DECLARE @x INT; SET @x = 3; SELECT @x AS c, 4 AS d
+    """)
+    assert await run("fetchone") == (1,)  # Leaves a row unread
+
+    assert await run("nextset") is True
+    assert [column[0] for column in run.cursor.description] == ["b"]
+    assert await run("fetchall") == []
+
+    assert await run("nextset") is True
+    assert [column[0] for column in run.cursor.description] == ["c", "d"]
+    assert await run("fetchall") == [(3, 4)]
+
+    assert await run("nextset") is None
+    assert await run("fetchall") == []
+
+
+async def test_executemany_rowcount(run):
+    await run("execute", "CREATE TABLE #t (a INT)")
+    await run("executemany", "INSERT INTO #t VALUES (%s)", [(1,), (2,), (3,)])
+    assert run.cursor.rowcount == 3
+    await run("executemany", "INSERT INTO #t VALUES (%s)", [])
+    assert run.cursor.rowcount == 0
+
+
+async def test_description_of_dates(run):
+    now = "SYSDATETIME()"
+    await run("execute", f"""
+        SELECT CAST({now} AS DATE), CAST({now} AS TIME), {now}, SYSDATETIMEOFFSET(),
+               GETDATE(), CAST({now} AS SMALLDATETIME)
+    """)
+    codes = [column[1] for column in run.cursor.description]
+    assert codes == [apymssql.DATETIME] * 6
+    assert isinstance((await run("fetchone"))[0], datetime.date)
+
+
+async def test_cancelled_fetch_does_not_skip_rows(params):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute(
+            "SELECT a.number FROM master..spt_values a, master..spt_values b")
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(cursor.fetchmany(100000), 0.005)
+        with pytest.raises(apymssql.OperationalError, match="cancelled"):
+            await cursor.fetchone()
+        await cursor.execute("SELECT 1")
+        assert await cursor.fetchall() == [(1,)]
+
+
+# Pool
+
+@pytest.fixture
+async def table(params):
+    """Name of an empty table that exists during the test."""
+    conn = apymssql.connect(**params, autocommit=True)
+    cursor = conn.cursor()
+    cursor.execute("DROP TABLE IF EXISTS apymssql_regressions")
+    cursor.execute("CREATE TABLE apymssql_regressions (a INT)")
+    yield "apymssql_regressions"
+    cursor.execute("DROP TABLE apymssql_regressions")
+    conn.close()
+
+
+async def test_pool_commits(params, table):
+    async with apymssql.create_pool(**params) as pool:
+        await pool.execute(f"INSERT INTO {table} VALUES (1)")
+        # Statements after the first result belong to the call too
+        await pool.execute(f"SELECT 1; INSERT INTO {table} VALUES (2)")
+        await pool.fetchone(
+            f"SELECT number FROM master..spt_values; INSERT INTO {table} VALUES (3)")
+        assert await pool.fetchval(f"INSERT INTO {table} OUTPUT inserted.a VALUES (4)") == 4
+        with pytest.raises(apymssql.OperationalError):
+            await pool.execute(f"INSERT INTO {table} VALUES (5); SELECT 1 / 0")
+    rows = value(params, f"SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a) FROM {table}")
+    assert rows == "1,2,3,4"
+
+
+async def test_released_connection_has_no_state(params, table):
+    state = """
+        SELECT @@SPID, @@TRANCOUNT, @@LOCK_TIMEOUT, OBJECT_ID('tempdb..#t'), @@OPTIONS,
+               @@TEXTSIZE, DB_NAME()
+    """
+    async with apymssql.create_pool(**params, max_size=1) as pool:
+        before = await pool.fetchone(state)
+        assert before[1] == 1
+        async with pool.connection() as conn:
+            cursor = await conn.cursor()
+            await cursor.execute(f"""
+                SET LOCK_TIMEOUT 5; SET ANSI_NULLS OFF; CREATE TABLE #t (a INT); USE master;
+                INSERT INTO tempdb..{table} VALUES (1); BEGIN TRAN
+            """)
+            conn.as_dict = True
+            await cursor.execute("SELECT number FROM master..spt_values")
+            await cursor.fetchone()
+        assert await pool.fetchone(state) == before
+        assert await pool.fetchval(f"SELECT COUNT(*) FROM {table}") == 0
+
+        async with pool.connection() as conn:
+            await conn.autocommit(True)
+        assert await pool.fetchone(state) == before
+
+
+async def test_pool_replaces_dead_connections(params):
+    admin = apymssql.connect(**params, autocommit=True)
+    try:
+        async with apymssql.create_pool(**params, max_size=1) as pool:
+            session = await pool.fetchval("SELECT @@SPID")
+            admin.cursor().execute(f"KILL {session}")
+            await asyncio.sleep(0.2)
+            assert await pool.fetchval("SELECT 1") == 1  # Lost while idle
+
+            async with pool.connection() as conn:
+                cursor = await conn.cursor()
+                await cursor.execute("SELECT @@SPID")
+                (session,) = await cursor.fetchone()
+                admin.cursor().execute(f"KILL {session}")
+                await asyncio.sleep(0.2)
+                with pytest.raises(apymssql.OperationalError):
+                    await cursor.execute("SELECT 1")
+                assert not conn.connected
+            assert await pool.fetchval("SELECT 1") == 1  # Lost while in use
+            assert pool.size == 1
+    finally:
+        admin.close()
+
+
+async def test_acquire_after_release_of_a_closed_connection(params):
+    async with apymssql.create_pool(**params, max_size=1) as pool:
+        conn = await pool.acquire()
+        waiting = asyncio.create_task(pool.acquire())
+        await asyncio.sleep(0.05)
+        await conn.close()
+        await pool.release(conn)
+        await pool.release(await asyncio.wait_for(waiting, 5))
+        assert pool.size == 1
+
+
+async def test_cancelled_query_does_not_block_or_shrink_the_pool(params):
+    async with apymssql.create_pool(**params, max_size=1) as pool:
+        start = time.perf_counter()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(pool.execute("WAITFOR DELAY '00:00:02'"), 0.3)
+        assert time.perf_counter() - start < 1
+        assert await asyncio.wait_for(pool.fetchval("SELECT 1"), 10) == 1
+
+
+async def test_cancelled_autocommit_does_not_reach_the_next_user(params):
+    async with apymssql.create_pool(**params, max_size=1) as pool:
+        async with pool.acquire() as conn:
+            cursor = await conn.cursor()
+            for call in (cursor.execute("WAITFOR DELAY '00:00:00.500'"), conn.autocommit(True)):
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(call, 0.1)
+        async with pool.acquire() as conn:
+            assert conn.autocommit_state is False
+            cursor = await conn.cursor()
+            await cursor.execute("SELECT @@TRANCOUNT")
+            assert await cursor.fetchone() == (1,)
+
+
+async def test_failed_connect_does_not_use_up_the_pool(params):
+    pool = apymssql.create_pool(**{**params, "password": "wrong"}, max_size=1)
+    for _ in range(2):
+        with pytest.raises(apymssql.OperationalError):
+            await asyncio.wait_for(pool.acquire(), 10)
+    assert pool.size == 0
+
+
+async def test_documented_context_managers(params):
+    async with apymssql.create_pool(**params, max_size=1) as pool:
+        for _ in range(2):
+            async with pool.acquire() as conn:
+                async with conn.cursor() as cursor:
+                    await cursor.execute("SELECT 1")
+                    assert await cursor.fetchone() == (1,)
+        assert pool.available == 1

@@ -3,10 +3,102 @@ Utility functions for apymssql.
 """
 
 import re
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
-from apymssql.exceptions import ProgrammingError
-from apymssql.types import NoParams
+from apymssql.exceptions import InterfaceError, ProgrammingError
+from apymssql.types import EncryptionLevel, NoParams, TDSVersion
+
+
+_TDS_VERSIONS = {
+    "7.0": TDSVersion.V7_0,
+    "7.1": TDSVersion.V7_1,
+    "7.2": TDSVersion.V7_2,
+    "7.3": TDSVersion.V7_3,
+    "7.4": TDSVersion.V7_4,
+}
+
+_ENCRYPTION_LEVELS = {
+    "default": EncryptionLevel.DEFAULT,
+    "off": EncryptionLevel.OFF,
+    "request": EncryptionLevel.REQUEST,
+    "require": EncryptionLevel.REQUIRE,
+}
+
+
+def parse_tds_version(version: str | None) -> int:
+    """Return the constant for a TDS version such as "7.4", the default."""
+    try:
+        return _TDS_VERSIONS[version or "7.4"]
+    except KeyError:
+        raise InterfaceError(
+            f"Unknown tds_version {version!r}; use one of {', '.join(_TDS_VERSIONS)}"
+        ) from None
+
+
+def parse_encryption(encryption: str | None) -> int | None:
+    """Return the constant for an encryption level such as "require"."""
+    if encryption is None:
+        return None
+    try:
+        return _ENCRYPTION_LEVELS[encryption]
+    except KeyError:
+        raise InterfaceError(
+            f"Unknown encryption {encryption!r}; use one of {', '.join(_ENCRYPTION_LEVELS)}"
+        ) from None
+
+
+def commit_transaction(tds: Any) -> None:
+    """Commit and start a new transaction, also if committing fails."""
+    with tds.lock:
+        try:
+            tds.execute_sql(b"COMMIT TRAN; IF @@TRANCOUNT = 0 BEGIN TRAN")
+        except Exception:
+            try:
+                tds.execute_sql(b"IF @@TRANCOUNT = 0 BEGIN TRAN")
+            except Exception:
+                pass  # The first error says more
+            raise
+
+
+def rollback_transaction(tds: Any) -> None:
+    """Roll back and start a new transaction; an error may have ended the old one."""
+    tds.execute_sql(b"IF @@TRANCOUNT > 0 ROLLBACK TRAN; BEGIN TRAN")
+
+
+class AwaitableContext(Coroutine):
+    """
+    A coroutine that also works with "async with".
+
+    "await" returns the result of the coroutine; "async with" also calls release with it
+    at the end.
+    """
+
+    def __init__(
+        self, coroutine: Coroutine, release: Callable[[Any], Awaitable[None]],
+    ) -> None:
+        self._coroutine = coroutine
+        self._release = release
+        self._result: Any = None
+
+    def send(self, value: Any) -> Any:
+        return self._coroutine.send(value)
+
+    def throw(self, *args: Any) -> Any:
+        return self._coroutine.throw(*args)
+
+    def close(self) -> None:
+        self._coroutine.close()
+
+    def __await__(self):
+        return self._coroutine.__await__()
+
+    async def __aenter__(self) -> Any:
+        self._result = await self._coroutine
+        return self._result
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        await self._release(self._result)
 
 
 def format_param(value: Any, use_n_prefix: bool = False) -> str:
@@ -26,10 +118,8 @@ def format_param(value: Any, use_n_prefix: bool = False) -> str:
         return "1" if value else "0"
     if isinstance(value, (int, float)):
         return str(value)
-    if isinstance(value, (bytes, bytearray)):
-        # Convert to hex string (original behavior)
-        hex_str = value.hex()
-        return f"0x{hex_str}" if hex_str else ""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"0x{value.hex()}"
     if isinstance(value, str):
         # Escape single quotes
         escaped = value.replace("'", "''")
@@ -61,15 +151,7 @@ def format_param(value: Any, use_n_prefix: bool = False) -> str:
     return f"{prefix}{escaped}'"
 
 
-def _format_bytes_param(value: bytes) -> str:
-    """Format a bytes value as SQL string (not hex)."""
-    if len(value) == 0:
-        return "''"
-    escaped = value.decode('utf-8', errors='replace').replace("'", "''")
-    return f"'{escaped}'"
-
-
-def _format_in_clause(items: tuple, use_n_prefix: bool = False, treat_bytes_as_string: bool = False) -> str:
+def _format_in_clause(items: tuple, use_n_prefix: bool = False) -> str:
     """Format a tuple for use in an IN clause (no spaces)."""
     if not items:
         return "()"
@@ -77,9 +159,7 @@ def _format_in_clause(items: tuple, use_n_prefix: bool = False, treat_bytes_as_s
     for item in items:
         if isinstance(item, (list, tuple)):
             # Recursively handle nested tuples
-            formatted.append(_format_in_clause(item, use_n_prefix, treat_bytes_as_string))
-        elif treat_bytes_as_string and isinstance(item, (bytes, bytearray)):
-            formatted.append(_format_bytes_param(item))
+            formatted.append(_format_in_clause(item, use_n_prefix))
         else:
             formatted.append(format_param(item, use_n_prefix))
     return "(" + ",".join(formatted) + ")"
@@ -207,9 +287,6 @@ def format_query(operation: str, params: Any = NoParams) -> bytes:
             # Convert %s to %d for integers
             operation = operation.replace('%s', '%d')
             formatted = operation % params
-        elif isinstance(params, bytes):
-            # Treat bytes as string
-            formatted = operation % _format_bytes_param(params)
         elif isinstance(params, str):
             # Wrap in tuple for processing
             params = (params,)
@@ -239,8 +316,8 @@ def format_query(operation: str, params: Any = NoParams) -> bytes:
             if idx < len(params):
                 val = params[idx]
                 if isinstance(val, (list, tuple)):
-                    # Replace %s with IN clause (with N prefix for strings, treat bytes as string)
-                    in_clause = _format_in_clause(val, use_n_prefix=True, treat_bytes_as_string=True)
+                    # Replace %s with IN clause (with N prefix for strings)
+                    in_clause = _format_in_clause(val, use_n_prefix=True)
                     operation = operation[:match.start()] + in_clause + operation[match.end():]
                     used_indices.add(idx)
 
@@ -250,8 +327,6 @@ def format_query(operation: str, params: Any = NoParams) -> bytes:
                 continue
             if isinstance(p, int):
                 formatted_values.append(p)  # Pass raw int for %d
-            elif isinstance(p, bytes):
-                formatted_values.append(_format_bytes_param(p))  # Treat bytes as string
             else:
                 formatted_values.append(format_param(p, use_n_prefix=True))
 
@@ -269,7 +344,7 @@ def format_query(operation: str, params: Any = NoParams) -> bytes:
                 # Replace both %(name)s and %(name)d with IN clause
                 for spec in ['s', 'd']:
                     pattern = rf'%\({name}\){spec}'
-                    in_clause = _format_in_clause(val, use_n_prefix=True, treat_bytes_as_string=True)
+                    in_clause = _format_in_clause(val, use_n_prefix=True)
                     operation = re.sub(pattern, in_clause, operation)
 
         # Named parameters - use N prefix for strings
@@ -280,8 +355,6 @@ def format_query(operation: str, params: Any = NoParams) -> bytes:
             elif isinstance(v, (list, tuple)):
                 # Skip - already handled above
                 continue
-            elif isinstance(v, bytes):
-                formatted_values[k] = _format_bytes_param(v)  # Treat bytes as string
             else:
                 formatted_values[k] = format_param(v, use_n_prefix=True)
         formatted = operation % formatted_values

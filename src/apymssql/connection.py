@@ -9,17 +9,7 @@ import datetime
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
-from apymssql._tds import (
-    ENCRYPTION_DEFAULT,
-    ENCRYPTION_OFF,
-    ENCRYPTION_REQUEST,
-    ENCRYPTION_REQUIRE,
-    TDSConnection,
-    TDS_7_4,
-    get_dbversion,
-    initialize,
-    shutdown,
-)
+from apymssql._tds import TDSConnection, get_dbversion
 from apymssql.cursor import Cursor
 from apymssql.exceptions import (
     DatabaseError,
@@ -27,6 +17,12 @@ from apymssql.exceptions import (
     OperationalError,
 )
 from apymssql.types import NoParams
+from apymssql.utils import (
+    commit_transaction,
+    parse_encryption,
+    parse_tds_version,
+    rollback_transaction,
+)
 
 if TYPE_CHECKING:
     pass
@@ -99,27 +95,8 @@ class Connection:
         self._timeout = timeout
         self._tds_conn: TDSConnection | None = None
 
-        # Map TDS version string to constant
-        tds_ver_map = {
-            "4.2": 4,
-            "5.0": 6,
-            "7.0": 8,
-            "7.1": 9,
-            "7.2": 10,
-            "7.3": 11,
-            "7.4": 12,
-        }
-        tds_ver = tds_ver_map.get(tds_version) if tds_version else TDS_7_4
-
-        # Map encryption string to constant
-        enc_map = {
-            None: None,
-            "default": ENCRYPTION_DEFAULT,
-            "off": ENCRYPTION_OFF,
-            "request": ENCRYPTION_REQUEST,
-            "require": ENCRYPTION_REQUIRE,
-        }
-        enc = enc_map.get(encryption)
+        tds_ver = parse_tds_version(tds_version)
+        enc = parse_encryption(encryption)
 
         try:
             self._tds_conn = TDSConnection(
@@ -156,7 +133,7 @@ class Connection:
 
     @property
     def connected(self) -> bool:
-        """Check if connection is open."""
+        """Check if connection is open; False also after a statement found it lost."""
         return self._tds_conn is not None and self._tds_conn.connected
 
     @property
@@ -237,8 +214,9 @@ class Connection:
             return
 
         try:
-            self._execute_sql("COMMIT TRAN")
-            self._execute_sql("BEGIN TRAN")
+            if self._tds_conn is None:
+                raise InterfaceError("Connection is closed")
+            commit_transaction(self._tds_conn)
         except Exception as e:
             raise OperationalError(f"Failed to commit: {e}")
 
@@ -248,12 +226,11 @@ class Connection:
             return
 
         try:
-            self._execute_sql("ROLLBACK TRAN")
-            self._execute_sql("BEGIN TRAN")
+            if self._tds_conn is None:
+                raise InterfaceError("Connection is closed")
+            rollback_transaction(self._tds_conn)
         except Exception as e:
-            # Ignore "no corresponding BEGIN TRANSACTION" errors
-            if "no corresponding BEGIN TRANSACTION" not in str(e):
-                raise OperationalError(f"Failed to rollback: {e}")
+            raise OperationalError(f"Failed to rollback: {e}")
 
     def close(self) -> None:
         """Close the connection."""
@@ -280,7 +257,7 @@ class Connection:
 
         if status:
             # Switching to autocommit: rollback current transaction
-            self._execute_sql("ROLLBACK TRAN")
+            self._execute_sql("IF @@TRANCOUNT > 0 ROLLBACK TRAN")
         else:
             # Switching from autocommit: start new transaction
             self._execute_sql("BEGIN TRAN")
@@ -368,11 +345,13 @@ class Connection:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         """Context manager exit."""
-        if exc_type is None:
-            self.commit()
-        else:
-            self.rollback()
-        self.close()
+        if self._tds_conn is None:
+            return
+        try:
+            if exc_type is None:
+                self.commit()
+        finally:
+            self.close()  # Rolls back what was not committed
 
     def __del__(self) -> None:
         """Destructor."""

@@ -5,20 +5,19 @@ Asynchronous Connection implementation for apymssql.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+import threading
+from typing import TYPE_CHECKING, Any, Callable
 
-from apymssql._tds import (
-    ENCRYPTION_DEFAULT,
-    ENCRYPTION_OFF,
-    ENCRYPTION_REQUEST,
-    ENCRYPTION_REQUIRE,
-    TDSConnection,
-    TDS_7_4,
-    get_dbversion,
-    initialize,
-)
+from apymssql._tds import TDSConnection
 from apymssql.acursor import AsyncCursor
 from apymssql.exceptions import InterfaceError, OperationalError
+from apymssql.utils import (
+    AwaitableContext,
+    commit_transaction,
+    parse_encryption,
+    parse_tds_version,
+    rollback_transaction,
+)
 
 if TYPE_CHECKING:
     from apymssql.pool import ConnectionPool
@@ -73,32 +72,28 @@ class AsyncConnection:
         self._as_dict = as_dict
         self._arraysize = arraysize
 
-        # Map TDS version
-        tds_ver_map = {
-            "4.2": 4, "5.0": 6,
-            "7.0": 8, "7.1": 9, "7.2": 10, "7.3": 11, "7.4": 12,
-        }
-        self._tds_version = tds_ver_map.get(tds_version) if tds_version else TDS_7_4
+        self._tds_version = parse_tds_version(tds_version)
+        self._encryption = parse_encryption(encryption)
 
-        # Map encryption
-        enc_map = {
-            None: None,
-            "default": ENCRYPTION_DEFAULT,
-            "off": ENCRYPTION_OFF,
-            "request": ENCRYPTION_REQUEST,
-            "require": ENCRYPTION_REQUIRE,
-        }
-        self._encryption = enc_map.get(encryption)
+        # What a pool restores when the connection is released
+        self._defaults = (autocommit, as_dict, arraysize)
 
         self._tds_conn: TDSConnection | None = None
-        self._connected = False
+        self._closed = False
         self._lock = asyncio.Lock()
 
     async def _get_tds_connection(self) -> TDSConnection:
-        """Get or create TDS connection."""
+        """Get the TDS connection; connect if this has never been done."""
         async with self._lock:
-            if self._tds_conn is None or not self._tds_conn.connected:
+            if self._tds_conn is None and not self._closed:
                 await self._connect()
+                if self._closed:  # close() was called meanwhile
+                    tds, self._tds_conn = self._tds_conn, None
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, tds.close)
+            # Do not connect again: the transaction and temporary tables are gone
+            if not self.connected:
+                raise InterfaceError("Connection is closed")
             return self._tds_conn
 
     async def _connect(self) -> None:
@@ -111,11 +106,7 @@ class AsyncConnection:
                 None,
                 self._create_tds_connection,
             )
-
-            self._connected = True
-
         except Exception as e:
-            self._connected = False
             if isinstance(e, (InterfaceError, OperationalError)):
                 raise
             raise OperationalError(f"Failed to connect: {e}")
@@ -145,18 +136,32 @@ class AsyncConnection:
 
         return tds
 
-    @staticmethod
-    def _restart_transaction(tds: TDSConnection, sql: bytes) -> None:
-        """End the transaction with sql and start a new one (blocking, run in executor)."""
-        with tds.lock:
-            tds.execute_sql(sql)
-            tds.execute_sql(b"BEGIN TRAN")
-
-    def _set_autocommit(self, tds: TDSConnection, status: bool) -> None:
+    def _set_autocommit_mode(self, tds: TDSConnection, status: bool) -> None:
         """Change the autocommit mode (blocking, run in executor)."""
-        with tds.lock:
-            tds.execute_sql(b"ROLLBACK TRAN" if status else b"BEGIN TRAN")
-            self._autocommit = status
+        tds.execute_sql(
+            b"IF @@TRANCOUNT > 0 ROLLBACK TRAN" if status else b"BEGIN TRAN")
+        self._autocommit = status
+
+    @staticmethod
+    async def _run(tds: TDSConnection, function: Callable[..., Any], *args: Any) -> Any:
+        """
+        Call function(tds, *args) in a worker thread that holds the lock of the connection.
+
+        When the task is cancelled, a function that is running goes on, and later calls
+        wait for it. One that still waits for the lock must not run any more: the
+        connection may have another user by then.
+        """
+        abandoned = threading.Event()
+
+        def work() -> Any:
+            with tds.lock:
+                return None if abandoned.is_set() else function(tds, *args)
+
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None, work)
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
 
     @staticmethod
     def _close_tds_connection(tds: TDSConnection, rollback: bool) -> None:
@@ -172,8 +177,8 @@ class AsyncConnection:
 
     @property
     def connected(self) -> bool:
-        """Check if connection is open."""
-        return self._connected and (self._tds_conn is not None and self._tds_conn.connected)
+        """Check if connection is open; False also after a statement found it lost."""
+        return self._tds_conn is not None and self._tds_conn.connected
 
     @property
     def autocommit_state(self) -> bool:
@@ -207,13 +212,13 @@ class AsyncConnection:
             return None
         return self._tds_conn.tds_version
 
-    async def cursor(
+    def cursor(
         self,
         as_dict: bool | None = None,
         arraysize: int | None = None,
-    ) -> AsyncCursor:
+    ) -> AwaitableContext:
         """
-        Create an async cursor.
+        Create an async cursor: "await conn.cursor()" or "async with conn.cursor()".
 
         Args:
             as_dict: Return rows as dicts.
@@ -227,7 +232,16 @@ class AsyncConnection:
         if arraysize is None:
             arraysize = self._arraysize
 
+        return AwaitableContext(
+            self._create_cursor(as_dict, arraysize), self._close_cursor,
+        )
+
+    async def _create_cursor(self, as_dict: bool, arraysize: int) -> AsyncCursor:
         return AsyncCursor(self, as_dict, arraysize)
+
+    @staticmethod
+    async def _close_cursor(cursor: AsyncCursor) -> None:
+        cursor.close()
 
     async def commit(self) -> None:
         """Commit current transaction."""
@@ -237,8 +251,7 @@ class AsyncConnection:
         tds = await self._get_tds_connection()
 
         try:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._restart_transaction, tds, b"COMMIT TRAN")
+            await self._run(tds, commit_transaction)
         except Exception as e:
             raise OperationalError(f"Failed to commit: {e}")
 
@@ -250,17 +263,15 @@ class AsyncConnection:
         tds = await self._get_tds_connection()
 
         try:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._restart_transaction, tds, b"ROLLBACK TRAN")
+            await self._run(tds, rollback_transaction)
         except Exception as e:
-            if "no corresponding BEGIN TRANSACTION" not in str(e):
-                raise OperationalError(f"Failed to rollback: {e}")
+            raise OperationalError(f"Failed to rollback: {e}")
 
     async def close(self) -> None:
         """Close the connection."""
+        self._closed = True
         tds = self._tds_conn
         self._tds_conn = None
-        self._connected = False
 
         if tds is not None:
             # Waits for a thread that still uses the connection after a cancelled task
@@ -268,6 +279,25 @@ class AsyncConnection:
             await loop.run_in_executor(
                 None, self._close_tds_connection, tds, not self._autocommit,
             )
+
+    def _busy(self) -> bool:
+        """Check if a thread still uses the connection, after a cancelled task."""
+        tds = self._tds_conn
+        if tds is None:
+            return False
+        if tds.lock.acquire(blocking=False):
+            tds.lock.release()
+            return False
+        return True
+
+    async def _reset(self) -> None:
+        """Give the connection the state of a new one, for the next user of a pool."""
+        tds = await self._get_tds_connection()
+        autocommit, _, _ = self._defaults
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, tds.reset, b"" if autocommit else b"BEGIN TRAN")
+        # Only now: a cancelled autocommit() may have finished just before the reset
+        self._autocommit, self._as_dict, self._arraysize = self._defaults
 
     async def autocommit(self, status: bool) -> None:
         """
@@ -281,21 +311,22 @@ class AsyncConnection:
 
         tds = await self._get_tds_connection()
 
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._set_autocommit, tds, status)
+        await self._run(tds, self._set_autocommit_mode, status)
 
     async def __aenter__(self) -> AsyncConnection:
         """Async context manager entry."""
-        await self._connect()
+        await self._get_tds_connection()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         """Async context manager exit."""
-        if exc_type is None:
-            await self.commit()
-        else:
-            await self.rollback()
-        await self.close()
+        if self._closed:
+            return
+        try:
+            if exc_type is None:
+                await self.commit()
+        finally:
+            await self.close()  # Rolls back what was not committed
 
     def __del__(self) -> None:
         """Destructor."""

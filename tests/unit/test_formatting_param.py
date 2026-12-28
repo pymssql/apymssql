@@ -33,6 +33,6 @@ def test_format_param_str():
 
 
 @pytest.mark.parametrize('val, expected', ((b"\x00\x01\x02", "0x000102"),
-                                           (b"", "")))
+                                           (b"", "0x")))
 def test_format_param_bytes(val, expected):
     assert format_param(val) == expected

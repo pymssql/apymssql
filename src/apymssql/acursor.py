@@ -4,8 +4,8 @@ Asynchronous Cursor implementation for apymssql.
 
 from __future__ import annotations
 
-import threading
-from typing import TYPE_CHECKING, Any, AsyncIterator, Sequence
+import asyncio
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Sequence
 
 from apymssql._tds import ROW_FORMAT_DICT, ROW_FORMAT_TUPLE, TDSConnection
 from apymssql.exceptions import (
@@ -47,6 +47,10 @@ class AsyncCursor:
         self._description: list[tuple] | None = None
         self._rownumber = 0
         self._rowcount = -1
+        self._request: int | None = None  # Statement that the results belong to
+        self._finished = True  # No rows left in the current result set
+        self._no_more_sets = True
+        self._interrupted = False
 
     @property
     def description(self) -> list[tuple] | None:
@@ -80,33 +84,43 @@ class AsyncCursor:
             raise InterfaceError("Cursor is closed")
         return self._connection
 
-    # The blocking work of the methods below. It runs in a worker thread and holds the
-    # lock, because the task may be cancelled and the connection used again meanwhile.
+    # The blocking work of the methods below, for AsyncConnection._run()
 
     @staticmethod
-    def _execute(
-        tds: TDSConnection, query: bytes, abandoned: threading.Event,
-    ) -> tuple[list[tuple], int]:
-        """Execute a query; return the column descriptions and the row count."""
-        with tds.lock:
-            tds.execute_sql(query, abandoned)
-            return tds.get_column_descriptions(), tds.rows_affected
+    def _execute(tds: TDSConnection, query: bytes) -> tuple[int, list[tuple], int]:
+        """Execute a query; return its request, column descriptions and row count."""
+        request = tds.execute_sql(query)
+        return request, tds.get_column_descriptions(), tds.rows_affected
 
     @staticmethod
     def _fetch_rows(
-        tds: TDSConnection, row_format: int, size: int | None,
+        tds: TDSConnection, row_format: int, size: int | None, request: int,
     ) -> tuple[list[tuple | dict], int | None]:
         """Fetch rows; return them and, after the last row, the row count."""
-        with tds.lock:
-            rows = tds.fetch_rows(row_format, size)
-            finished = size is None or len(rows) < size
-            return rows, tds.rows_affected if finished else None
+        rows = tds.fetch_rows(row_format, size, request)
+        finished = size is None or len(rows) < size
+        return rows, tds.rows_affected if finished else None
 
     @staticmethod
-    def _next_result(tds: TDSConnection) -> list[tuple] | None:
-        """Move to the next result set; return its descriptions or None."""
-        with tds.lock:
-            return tds.get_column_descriptions() if tds.next_result() else None
+    def _next_result(tds: TDSConnection, request: int) -> tuple[list[tuple], int] | None:
+        """Move to the next result set; return its descriptions and row count, or None."""
+        if not tds.next_result(request):
+            return None
+        return tds.get_column_descriptions(), tds.rows_affected
+
+    async def _read(self, function: Callable[..., Any], *args: Any) -> Any:
+        """Call a function that reads results of the last statement."""
+        tds = await self._check_connection()._get_tds_connection()
+        try:
+            return await self._connection._run(tds, function, *args, self._request)
+        except asyncio.CancelledError:
+            self._interrupted = True  # The thread may have read rows that nobody got
+            raise
+
+    def _check_interrupted(self) -> None:
+        if self._interrupted:
+            raise OperationalError(
+                "Rows were lost when a fetch was cancelled; execute the query again")
 
     async def execute(
         self,
@@ -123,24 +137,23 @@ class AsyncCursor:
         Returns:
             self for method chaining.
         """
-        import asyncio
-
         conn = self._check_connection()
         tds = await conn._get_tds_connection()
-        abandoned = threading.Event()
 
         self._description = None
         self._rownumber = 0
         self._rowcount = -1
+        self._finished = self._no_more_sets = True
+        self._interrupted = False
 
         try:
             query = format_query(operation, params)
 
             # Run sync execute in thread pool
-            loop = asyncio.get_running_loop()
-            self._description, self._rowcount = await loop.run_in_executor(
-                None, self._execute, tds, query, abandoned,
+            self._request, self._description, self._rowcount = await conn._run(
+                tds, self._execute, query,
             )
+            self._finished = self._no_more_sets = not self._description
 
             if self._as_dict and self._description:
                 columns_without_names = [
@@ -150,10 +163,6 @@ class AsyncCursor:
                 if columns_without_names:
                     raise ColumnsWithoutNamesError(columns_without_names)
 
-        except asyncio.CancelledError:
-            # The thread goes on; the next statement waits for it and drops its results
-            abandoned.set()
-            raise
         except Exception as e:
             if isinstance(e, (InterfaceError, ColumnsWithoutNamesError)):
                 raise
@@ -176,13 +185,17 @@ class AsyncCursor:
         Returns:
             self for method chaining.
         """
+        self._check_connection()
+
         self._description = None
-        self._rowcount = 0
+        self._rowcount = total = 0
 
         for params in seq_of_params:
             await self.execute(operation, params)
-            if self._rowcount >= 0:
-                self._rowcount += self._rowcount
+            # -1 means unknown, which makes the sum unknown too
+            total = -1 if total < 0 or self._rowcount < 0 else total + self._rowcount
+
+        self._rowcount = total
 
         return self
 
@@ -198,27 +211,25 @@ class AsyncCursor:
 
     async def _fetch(self, size: int | None) -> list[tuple | dict]:
         """Fetch up to size rows, or all remaining rows, in one executor call."""
-        import asyncio
-
-        conn = self._check_connection()
-        tds = await conn._get_tds_connection()
+        await self._check_connection()._get_tds_connection()
+        self._check_interrupted()
 
         if self._description is None:
             raise OperationalError("No query executed")
+        if self._finished:
+            return []
 
         row_format = ROW_FORMAT_DICT if self._as_dict else ROW_FORMAT_TUPLE
 
         # Run sync fetch in thread pool
-        loop = asyncio.get_running_loop()
         try:
-            rows, rowcount = await loop.run_in_executor(
-                None, self._fetch_rows, tds, row_format, size,
-            )
+            rows, rowcount = await self._read(self._fetch_rows, row_format, size)
         except Exception as e:
             raise OperationalError(f"Fetch failed: {e}")
 
         if rowcount is not None:
             self._rowcount = rowcount
+            self._finished = True
 
         self._rownumber += len(rows)
         return rows
@@ -311,21 +322,29 @@ class AsyncCursor:
         return tuple()
 
     async def nextset(self) -> bool | None:
-        """Move to next result set."""
-        import asyncio
+        """
+        Move to the next result set and drop the unread rows of the current one.
 
-        conn = self._check_connection()
-        tds = await conn._get_tds_connection()
+        Results without columns, such as the row count of an INSERT, are skipped.
 
-        loop = asyncio.get_running_loop()
+        Returns:
+            True if more results, None if no more results.
+        """
+        await self._check_connection()._get_tds_connection()
+        self._check_interrupted()
+        if self._no_more_sets:
+            return None
+
         try:
-            description = await loop.run_in_executor(None, self._next_result, tds)
+            result = await self._read(self._next_result)
         except Exception as e:
             raise OperationalError(f"Failed to move to the next result set: {e}")
 
-        if description is not None:
-            self._description = description
+        if result is not None:
+            self._description, self._rowcount = result
             self._rownumber = 0
+            self._finished = False
             return True
 
+        self._finished = self._no_more_sets = True
         return None

@@ -5,8 +5,11 @@ Asynchronous connection pool for apymssql.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncGenerator
+
+from apymssql.utils import AwaitableContext
 
 if TYPE_CHECKING:
     from apymssql.aconnection import AsyncConnection
@@ -89,76 +92,106 @@ class ConnectionPool:
 
         self._min_size = min_size
         self._max_size = max_size
-        self._pool: asyncio.Queue = asyncio.Queue()
+        self._idle: deque[AsyncConnection] = deque()
+        self._lent: set[AsyncConnection] = set()
         self._size = 0
-        self._lock = asyncio.Lock()
+        # One slot for each connection that is lent, so release() always wakes a waiter
+        self._slots = asyncio.Semaphore(max_size)
+        self._releases: set[asyncio.Task] = set()
         self._closed = False
 
-    async def _create_connection(self):
+    async def _create_connection(self) -> AsyncConnection:
         """Create a new connection."""
         from apymssql.aconnection import AsyncConnection
 
         conn = AsyncConnection(**self._conn_params)
         await conn._connect()
+        self._size += 1
         return conn
+
+    async def _discard(self, conn: AsyncConnection) -> None:
+        """Close a connection that leaves the pool."""
+        self._size -= 1
+        await conn.close()
 
     async def initialize(self) -> None:
         """Initialize the pool with minimum connections."""
         for _ in range(self._min_size):
-            conn = await self._create_connection()
-            await self._pool.put(conn)
-            self._size += 1
+            self._idle.append(await self._create_connection())
 
-    async def acquire(self) -> AsyncConnection:
+    def acquire(self) -> AwaitableContext:
         """
         Acquire a connection from the pool.
+
+        Use "async with pool.acquire() as conn", or "conn = await pool.acquire()" and
+        then release(conn).
 
         Returns:
             AsyncConnection instance.
         """
+        return AwaitableContext(self._acquire(), self.release)
+
+    async def _acquire(self) -> AsyncConnection:
         if self._closed:
             raise RuntimeError("Pool is closed")
 
-        async with self._lock:
-            # Try to get from pool
-            try:
-                conn = self._pool.get_nowait()
-                if conn.connected:
-                    return conn
-                # Connection is dead, create new one
-                self._size -= 1
-            except asyncio.QueueEmpty:
-                pass
+        await self._slots.acquire()
+        try:
+            conn = None
+            while conn is None:
+                if self._closed:
+                    raise RuntimeError("Pool is closed")
+                if not self._idle:
+                    conn = await self._create_connection()
+                    break
+                conn = self._idle.popleft()
+                if not conn._tds_conn.is_alive():
+                    dead, conn = conn, None
+                    await self._discard(dead)
+        except BaseException:
+            self._slots.release()
+            raise
 
-            # Create new if under max
-            if self._size < self._max_size:
-                conn = await self._create_connection()
-                self._size += 1
-                return conn
-
-        # Wait for available connection
-        conn = await self._pool.get()
-        if not conn.connected:
-            # Reconnect dead connection
-            await conn._connect()
+        self._lent.add(conn)
         return conn
 
     async def release(self, conn: AsyncConnection) -> None:
         """
         Release a connection back to the pool.
 
+        The next user gets it in the state of a new connection: a transaction that was not
+        committed is rolled back, and temporary tables and settings are gone.
+
         Args:
             conn: Connection to release.
         """
-        if self._closed:
-            await conn.close()
-            return
+        if conn not in self._lent:
+            raise RuntimeError("The connection was not acquired from this pool")
+        self._lent.remove(conn)
 
-        if conn.connected:
-            await self._pool.put(conn)
-        else:
-            async with self._lock:
-                self._size -= 1
+        # A task of its own, so that cancelling the caller does not lose the connection
+        task = asyncio.create_task(self._take_back(conn))
+        self._releases.add(task)
+        task.add_done_callback(self._releases.discard)
+        # After a cancelled query the server may be busy for long; do not wait for that
+        if not conn._busy():
+            await asyncio.shield(task)
+
+    async def _take_back(self, conn: AsyncConnection) -> None:
+        """Reset a released connection, or close it if that is not possible."""
+        try:
+            if not self._closed and conn.connected:
+                try:
+                    await conn._reset()
+                except Exception:
+                    pass  # The connection is lost or unusable
+                else:
+                    if not self._closed:
+                        self._idle.append(conn)
+                        return
+            await self._discard(conn)
+        finally:
+            self._slots.release()
 
     @asynccontextmanager
     async def connection(self) -> AsyncGenerator[AsyncConnection, None]:
@@ -182,14 +215,17 @@ class ConnectionPool:
             yield conn
 
     async def close(self) -> None:
-        """Close all connections in the pool."""
+        """
+        Close all connections in the pool.
+
+        Connections that are still in use are closed when they are released.
+        """
         self._closed = True
 
-        while not self._pool.empty():
-            conn = await self._pool.get()
-            await conn.close()
-
-        self._size = 0
+        while self._idle:
+            await self._discard(self._idle.popleft())
+        if self._releases:
+            await asyncio.gather(*self._releases, return_exceptions=True)
 
     async def __aenter__(self) -> ConnectionPool:
         """Async context manager entry."""
@@ -208,12 +244,24 @@ class ConnectionPool:
     @property
     def available(self) -> int:
         """Get number of available connections."""
-        return self._pool.qsize()
+        return len(self._idle)
 
     @property
     def closed(self) -> bool:
         """Check if pool is closed."""
         return self._closed
+
+    async def _run(self, operation: str, params: Any, fetch: str) -> Any:
+        """Execute a query, call the fetch method, and commit."""
+        async with self.connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(operation, params)
+                result = await getattr(cursor, fetch)()
+                # Committing drops unread results, which can stop the later statements
+                while await cursor.nextset():
+                    pass
+            await conn.commit()
+            return result
 
     async def execute(
         self,
@@ -221,7 +269,7 @@ class ConnectionPool:
         params: Any = None,
     ) -> Any:
         """
-        Execute a query using a pooled connection.
+        Execute a query using a pooled connection, and commit.
 
         Args:
             operation: SQL statement.
@@ -230,10 +278,7 @@ class ConnectionPool:
         Returns:
             Query result.
         """
-        async with self.connection() as conn:
-            async with await conn.cursor() as cursor:
-                await cursor.execute(operation, params)
-                return await cursor.fetchall()
+        return await self._run(operation, params, "fetchall")
 
     async def fetchone(
         self,
@@ -241,7 +286,7 @@ class ConnectionPool:
         params: Any = None,
     ) -> tuple | dict | None:
         """
-        Execute a query and fetch one row.
+        Execute a query, fetch one row, and commit.
 
         Args:
             operation: SQL statement.
@@ -250,10 +295,7 @@ class ConnectionPool:
         Returns:
             Single row or None.
         """
-        async with self.connection() as conn:
-            async with await conn.cursor() as cursor:
-                await cursor.execute(operation, params)
-                return await cursor.fetchone()
+        return await self._run(operation, params, "fetchone")
 
     async def fetchall(
         self,
@@ -261,7 +303,7 @@ class ConnectionPool:
         params: Any = None,
     ) -> list[tuple | dict]:
         """
-        Execute a query and fetch all rows.
+        Execute a query, fetch all rows, and commit.
 
         Args:
             operation: SQL statement.
@@ -270,10 +312,7 @@ class ConnectionPool:
         Returns:
             List of rows.
         """
-        async with self.connection() as conn:
-            async with await conn.cursor() as cursor:
-                await cursor.execute(operation, params)
-                return await cursor.fetchall()
+        return await self._run(operation, params, "fetchall")
 
     async def fetchval(
         self,
@@ -282,7 +321,7 @@ class ConnectionPool:
         column: int = 0,
     ) -> Any:
         """
-        Execute a query and fetch a single value.
+        Execute a query, fetch a single value, and commit.
 
         Args:
             operation: SQL statement.
