@@ -19,9 +19,11 @@ from apymssql.exceptions import (
 from apymssql.types import NoParams
 from apymssql.utils import (
     commit_transaction,
+    format_param,
     parse_encryption,
     parse_tds_version,
     rollback_transaction,
+    without_zero_offset,
 )
 
 if TYPE_CHECKING:
@@ -65,6 +67,7 @@ class Connection:
         read_only: bool = False,
         as_dict: bool = False,
         arraysize: int = 1,
+        use_datetime2: bool = False,
     ) -> None:
         """
         Create a new connection to SQL Server.
@@ -85,6 +88,8 @@ class Connection:
             read_only: Connect with read-only intent.
             as_dict: Default for cursor.as_dict.
             arraysize: Default for cursor.arraysize.
+            use_datetime2: Send datetimes with microseconds, as DATETIME2 accepts, instead of
+                milliseconds, as DATETIME accepts.
         """
         self._server = server
         self._port = port
@@ -93,6 +98,7 @@ class Connection:
         self._as_dict = as_dict
         self._arraysize = arraysize
         self._timeout = timeout
+        self._use_datetime2 = use_datetime2
         self._tds_conn: TDSConnection | None = None
 
         tds_ver = parse_tds_version(tds_version)
@@ -318,24 +324,13 @@ class Connection:
 
     def _format_value(self, value: Any) -> str:
         """Format a value for SQL INSERT."""
-        if value is None:
-            return "NULL"
-        if isinstance(value, bool):
-            return "1" if value else "0"
-        if isinstance(value, (int, float)):
-            return str(value)
-        if isinstance(value, str):
-            escaped = value.replace("'", "''")
-            return f"N'{escaped}'"
-        if isinstance(value, bytes):
-            return f"0x{value.hex()}"
-        if isinstance(value, datetime.datetime):
-            return f"'{value.isoformat()}'"
-        if isinstance(value, datetime.date):
-            return f"'{value.isoformat()}'"
-
-        escaped = str(value).replace("'", "''")
-        return f"N'{escaped}'"
+        if isinstance(value, datetime.datetime) and value.microsecond:
+            if value.tzinfo is not None:
+                value = without_zero_offset(value)
+            if value.tzinfo is None:
+                # DATETIME does not accept text with microseconds, but it accepts this
+                return f"CAST('{value.isoformat()}' AS datetime2)"
+        return format_param(value, use_n_prefix=True)
 
     def __enter__(self) -> Connection:
         """Context manager entry."""
@@ -373,6 +368,7 @@ def connect(
     autocommit: bool = False,
     tds_version: str | None = None,
     arraysize: int = 1,
+    use_datetime2: bool = False,
     **kwargs: Any,
 ) -> Connection:
     """
@@ -396,6 +392,8 @@ def connect(
         autocommit: Enable autocommit mode.
         tds_version: TDS protocol version.
         arraysize: Default fetch size.
+        use_datetime2: Send datetimes with microseconds, as DATETIME2 accepts, instead of
+            milliseconds, as DATETIME accepts.
         **kwargs: Additional arguments (ignored).
 
     Returns:
@@ -425,6 +423,7 @@ def connect(
         read_only=read_only,
         as_dict=as_dict,
         arraysize=arraysize,
+        use_datetime2=use_datetime2,
     )
 
 

@@ -182,6 +182,26 @@ conn.close()
 
 `bytes` and `bytearray` are sent as binary values. For text columns, pass `str`.
 
+#### Dates with Microseconds
+
+A `datetime` is sent with milliseconds, as in pymssql, because `DATETIME` does not accept
+more decimals. **Microseconds are cut off, also for `DATETIME2` columns.** To send them,
+open the connection with `use_datetime2`, or wrap a value in `datetime2`:
+
+```python
+conn = apymssql.connect("localhost", "sa", "password", "mydb", use_datetime2=True)
+
+value = apymssql.datetime2(2024, 1, 2, 3, 4, 5, 123456)
+cursor.execute("INSERT INTO events (created) VALUES (%s)", (value,))
+```
+
+`DATETIME` and `SMALLDATETIME` columns then refuse values with microseconds. Write
+`CAST(%s AS datetime2)` for them.
+
+- A `datetime` with a UTC offset of zero is sent without the offset. With another offset
+  it is sent with microseconds and offset, which `DATETIME` does not accept.
+- `Connection.bulk_copy()` always keeps microseconds, and works with both column types.
+
 ### Several Statements on One Connection
 
 Executing a statement, or `commit()` and `rollback()`, drops the unread rows of the
@@ -227,9 +247,12 @@ the `timeout` parameter instead.
 ### Cancelling Async Queries
 
 After a query was cancelled, for example by `asyncio.wait_for()`, the next statement on
-the connection stops it on the server. A cancelled `INSERT` may or may not have been
-carried out. If a thread was already waiting for the answer, the next statement waits
-until the cancelled query ends.
+the connection stops it on the server. `commit()` and `rollback()` do that too. If a
+thread was already waiting for the answer, they wait until the cancelled query ends.
+
+A cancelled `INSERT` may or may not have been carried out, and of several statements in
+one `execute()`, perhaps only the first ones. **Call `rollback()` after cancelling:**
+`commit()` would store such a half-finished change. With autocommit, it is stored already.
 
 ### Transactions
 
@@ -277,6 +300,8 @@ Create a new synchronous connection.
   if the server cannot encrypt. It checks the certificate only if `freetds.conf` sets a
   `ca file`.
 - `read_only` (bool): Read-only intent (default: False)
+- `use_datetime2` (bool): Send microseconds of `datetime` values (default: False). See
+  [Dates with Microseconds](#dates-with-microseconds).
 
 #### `Connection` Methods
 

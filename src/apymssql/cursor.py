@@ -45,6 +45,7 @@ class Cursor:
         self._connection = connection
         self._as_dict = as_dict
         self._arraysize = arraysize
+        self._use_datetime2 = connection._use_datetime2
         self._description: list[tuple] | None = None
         self._rownumber = 0
         self._rowcount = -1
@@ -118,7 +119,7 @@ class Cursor:
         self._finished = self._no_more_sets = True
 
         try:
-            query = format_query(operation, params)
+            query = format_query(operation, params, self._use_datetime2)
             self._request = tds.execute_sql(query)
 
             # Get column descriptions
@@ -316,7 +317,8 @@ class Cursor:
         # Build EXEC statement
         if parameters:
             param_str = ", ".join(
-                format_param(p) for p in parameters
+                format_param(p, use_n_prefix=True, use_datetime2=self._use_datetime2)
+                for p in parameters
             )
             sql = f"EXEC {procname} {param_str}"
         else:

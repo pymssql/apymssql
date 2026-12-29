@@ -45,6 +45,7 @@ class AsyncCursor:
         self._connection = connection
         self._as_dict = as_dict
         self._arraysize = arraysize
+        self._use_datetime2 = connection._use_datetime2
         self._description: list[tuple] | None = None
         self._rownumber = 0
         self._rowcount = -1
@@ -204,7 +205,7 @@ class AsyncCursor:
         self._drop_ahead()
 
         try:
-            query = format_query(operation, params)
+            query = format_query(operation, params, self._use_datetime2)
 
             options = (self._row_format, conn._read_ahead_count)
             answer = await conn._run_in_loop(tds, query, self._finish, *options)
@@ -392,7 +393,8 @@ class AsyncCursor:
         """
         if parameters:
             param_str = ", ".join(
-                format_param(p) for p in parameters
+                format_param(p, use_n_prefix=True, use_datetime2=self._use_datetime2)
+                for p in parameters
             )
             sql = f"EXEC {procname} {param_str}"
         else:

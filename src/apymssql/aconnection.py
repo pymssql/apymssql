@@ -61,6 +61,7 @@ class AsyncConnection:
         as_dict: bool = False,
         arraysize: int = 1,
         read_ahead_count: int = DEFAULT_READ_AHEAD_COUNT,
+        use_datetime2: bool = False,
     ) -> None:
         """Initialize connection parameters."""
         if read_ahead_count < 0:
@@ -80,6 +81,7 @@ class AsyncConnection:
         self._as_dict = as_dict
         self._arraysize = arraysize
         self._read_ahead_count = read_ahead_count
+        self._use_datetime2 = use_datetime2
 
         self._tds_version = parse_tds_version(tds_version)
         self._encryption = parse_encryption(encryption)
@@ -432,6 +434,7 @@ async def async_connect(
     tds_version: str | None = None,
     arraysize: int = 1,
     read_ahead_count: int = DEFAULT_READ_AHEAD_COUNT,
+    use_datetime2: bool = False,
     **kwargs: Any,
 ) -> AsyncConnection:
     """
@@ -454,6 +457,8 @@ async def async_connect(
         tds_version: TDS version.
         arraysize: Default fetch size.
         read_ahead_count: Rows that execute() reads ahead, to fetch them without a thread.
+        use_datetime2: Send datetimes with microseconds, as DATETIME2 accepts, instead of
+            milliseconds, as DATETIME accepts.
 
     Returns:
         AsyncConnection instance.
@@ -481,6 +486,7 @@ async def async_connect(
         as_dict=as_dict,
         arraysize=arraysize,
         read_ahead_count=read_ahead_count,
+        use_datetime2=use_datetime2,
     )
 
     await conn._connect()

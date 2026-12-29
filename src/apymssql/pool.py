@@ -50,6 +50,7 @@ class ConnectionPool:
         min_size: int = 1,
         max_size: int = 10,
         read_ahead_count: int = DEFAULT_READ_AHEAD_COUNT,
+        use_datetime2: bool = False,
     ) -> None:
         """
         Initialize connection pool.
@@ -73,6 +74,8 @@ class ConnectionPool:
             min_size: Minimum connections.
             max_size: Maximum connections.
             read_ahead_count: Rows that execute() reads ahead.
+            use_datetime2: Send datetimes with microseconds, as DATETIME2 accepts, instead of
+                milliseconds, as DATETIME accepts.
         """
         self._conn_params = {
             "server": server,
@@ -91,6 +94,7 @@ class ConnectionPool:
             "as_dict": as_dict,
             "arraysize": arraysize,
             "read_ahead_count": read_ahead_count,
+            "use_datetime2": use_datetime2,
         }
 
         self._min_size = min_size

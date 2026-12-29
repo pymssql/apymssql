@@ -69,6 +69,7 @@ from apymssql.types import (
     TDSVersion,
     EncryptionLevel,
     NoParams,
+    datetime2,
 )
 
 # Try to import the compiled Cython module
@@ -161,6 +162,7 @@ __all__ = [
     "TDSVersion",
     "EncryptionLevel",
     "NoParams",
+    "datetime2",
 
     # Sync API
     "connect",

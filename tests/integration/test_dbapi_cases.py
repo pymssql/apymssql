@@ -44,26 +44,21 @@ def cursor(conn):
 # Values
 
 DATETIME = datetime.datetime
-known_failure = pytest.mark.xfail(
-    strict=True, raises=apymssql.OperationalError,
-    reason="The server does not convert text with 6 decimals to DATETIME",
-)
+DATETIME2 = apymssql.datetime2
 
 
 @pytest.mark.parametrize("sql_type, value", [
     pytest.param("datetime", DATETIME(1753, 1, 1), id="datetime-min"),
-    pytest.param("datetime", DATETIME(9999, 12, 31, 23, 59, 59, 997000), id="datetime-max",
-                 marks=known_failure),
-    pytest.param("datetime", DATETIME(2024, 5, 6, 7, 8, 9, 123000), id="datetime",
-                 marks=known_failure),
+    pytest.param("datetime", DATETIME(9999, 12, 31, 23, 59, 59, 997000), id="datetime-max"),
+    pytest.param("datetime", DATETIME(2024, 5, 6, 7, 8, 9, 123000), id="datetime"),
     pytest.param("date", datetime.date(1, 1, 1), id="date-min"),
     pytest.param("time(7)", datetime.time(0, 0), id="time-min"),
     pytest.param("time(7)", datetime.time(23, 59, 59, 999999), id="time-max"),
     pytest.param("time(7)", datetime.time(12, 34, 56, 789012), id="time"),
     pytest.param("datetime2", DATETIME(1, 1, 1), id="datetime2-min"),
-    pytest.param("datetime2", DATETIME(9999, 12, 31, 23, 59, 59, 999999), id="datetime2-max"),
-    pytest.param("datetime2", DATETIME(2024, 5, 6, 7, 8, 9, 123456), id="datetime2"),
-    pytest.param("datetime2(6)", DATETIME(2024, 1, 1, 0, 0, 0, 1), id="datetime2-microsecond"),
+    pytest.param("datetime2", DATETIME2(9999, 12, 31, 23, 59, 59, 999999), id="datetime2-max"),
+    pytest.param("datetime2", DATETIME2(2024, 5, 6, 7, 8, 9, 123456), id="datetime2"),
+    pytest.param("datetime2(6)", DATETIME2(2024, 1, 1, 0, 0, 0, 1), id="datetime2-microsecond"),
     pytest.param("nvarchar(50)", "héllo 日本語", id="nvarchar"),
     pytest.param("nvarchar(max)", "日" * 5000, id="nvarchar-max"),
     pytest.param("text", "x" * 10000, id="text"),
@@ -77,7 +72,7 @@ def test_insert_and_select(cursor, sql_type, value):
     cursor.execute("SELECT a FROM #value")
     row = cursor.fetchone()
     assert row == (value,)
-    assert type(row[0]) is type(value)
+    assert type(row[0]) is (DATETIME if isinstance(value, DATETIME) else type(value))
 
 
 def test_current_datetime(cursor):

@@ -10,7 +10,7 @@ from decimal import Decimal
 import pytest
 
 from apymssql.utils import _format_simple, format_query
-from apymssql.types import NoParams
+from apymssql.types import NoParams, datetime2
 
 
 
@@ -270,7 +270,13 @@ def test_too_many_params():
     (True, "1"),
     (None, "NULL"),
     (Decimal("-1.10"), "-1.10"),
-    (datetime.datetime(2020, 1, 2, 3, 4, 5, 6), "'2020-01-02T03:04:05.000006'"),
+    (datetime.datetime(2020, 1, 2, 3, 4, 5, 6789), "'2020-01-02T03:04:05.006'"),
+    (datetime.datetime(2020, 1, 2, 3, 4, 5), "'2020-01-02T03:04:05'"),
+    (datetime2(2020, 1, 2, 3, 4, 5, 6), "'2020-01-02T03:04:05.000006'"),
+    (datetime.datetime(2020, 1, 2, 3, 4, 5, 6789, datetime.timezone.utc),
+     "'2020-01-02T03:04:05.006'"),
+    (datetime.datetime(2020, 1, 2, 3, 4, 5, 6, datetime.timezone(datetime.timedelta(hours=1))),
+     "'2020-01-02T03:04:05.000006+01:00'"),
     (datetime.date(2020, 1, 2), "'2020-01-02'"),
     (datetime.time(3, 4), "'03:04:00'"),
     (b"\x00\xff", "0x00ff"),

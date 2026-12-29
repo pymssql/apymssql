@@ -735,6 +735,123 @@ def test_fetchone_state(params):
         cursor.fetchone()
 
 
+MOMENT = datetime.datetime(2024, 5, 6, 7, 8, 9, 123456)
+UTC = datetime.timezone.utc
+
+
+@pytest.mark.parametrize("sql_type", ["datetime", "smalldatetime", "datetime2", "datetimeoffset"])
+@pytest.mark.parametrize("moment", [MOMENT, MOMENT.replace(tzinfo=UTC)])
+async def test_datetime_parameter(run, sql_type, moment):
+    await run("execute", f"CREATE TABLE #t (a {sql_type})")
+    for sql, args in [
+        ("INSERT INTO #t VALUES (%s)", (moment,)),
+        ("INSERT INTO #t VALUES (%(a)s)", {"a": moment}),
+        ("INSERT INTO #t VALUES (%s) -- %%", [moment]),
+        ("INSERT INTO #t VALUES (%s)", moment),
+    ]:
+        await run("execute", sql, args)
+    await run("execute", "SELECT a FROM #t")
+    expected = MOMENT.replace(microsecond=123000)
+    if sql_type == "smalldatetime":
+        expected = MOMENT.replace(second=0, microsecond=0)
+    elif sql_type == "datetimeoffset":
+        expected = expected.replace(tzinfo=UTC)
+    assert await run("fetchall") == [(expected,)] * 4
+
+
+async def test_datetime_parameter_of_a_procedure(run):
+    await run("execute", "CREATE PROCEDURE #p @a datetime, @b datetime2 AS SELECT @a, @b")
+    await run("callproc", "#p", (MOMENT, apymssql.datetime2(2024, 5, 6, 7, 8, 9, 123456)))
+    assert await run("fetchall") == [(MOMENT.replace(microsecond=123000), MOMENT)]
+
+
+async def test_text_parameter_of_a_procedure(run):
+    await run("execute", "CREATE PROCEDURE #p @a nvarchar(20), @b varchar(20) AS SELECT @a, @b")
+    await run("callproc", "#p", ("é日'本", "it's"))
+    assert await run("fetchall") == [("é日'本", "it's")]
+
+
+async def test_datetime_ignores_the_date_format_of_the_language(run):
+    await run("execute", "SET LANGUAGE French")
+    await run("execute", "SELECT CAST(%s AS datetime)", (MOMENT,))
+    assert await run("fetchone") == (MOMENT.replace(microsecond=123000),)
+
+
+async def test_use_datetime2(params):
+    sql = "SELECT CAST(%s AS datetime2)"
+    conn = apymssql.connect(**params, use_datetime2=True)
+    cursor = conn.cursor()
+    for args in ((MOMENT,), {"a": MOMENT}, MOMENT):
+        cursor.execute(sql.replace("%s", "%(a)s") if type(args) is dict else sql, args)
+        assert cursor.fetchone() == (MOMENT,)
+    cursor.execute("SELECT 1 WHERE CAST('2024-05-06T07:08:09.123456' AS datetime2) IN %s",
+                   ((MOMENT, None),))
+    assert cursor.fetchone() == (1,)
+    cursor.execute("CREATE PROCEDURE #p @a datetime2 AS SELECT @a")
+    cursor.callproc("#p", (MOMENT,))
+    assert cursor.fetchone() == (MOMENT,)
+    conn.close()
+
+    async with await apymssql.async_connect(**params, use_datetime2=True) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute(sql, (MOMENT,))
+        assert await cursor.fetchone() == (MOMENT,)
+    async with apymssql.create_pool(**params, use_datetime2=True) as pool:
+        assert await pool.fetchval(sql, (MOMENT,)) == MOMENT
+
+
+def test_bulk_copy_datetimes(params):
+    conn = apymssql.connect(**params)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("CREATE TABLE #t (a datetime, b datetime2, c datetimeoffset)")
+        conn.bulk_copy("#t", [(MOMENT,) * 3, (MOMENT.replace(tzinfo=UTC),) * 3])
+        cursor.execute("SELECT * FROM #t")
+        assert cursor.fetchall() == [
+            (MOMENT.replace(microsecond=123000), MOMENT, MOMENT.replace(tzinfo=UTC))] * 2
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("sql_type, value, expected", [
+    ("varbinary(20)", b"\0\xff", b"\0\xff"),
+    ("varbinary(20)", bytearray(b"\0\xff"), b"\0\xff"),
+    ("varbinary(20)", memoryview(b"\0\xff"), b"\0\xff"),
+    ("decimal(9, 2)", Decimal("1E+3"), Decimal("1000.00")),
+    ("decimal(38, 10)", Decimal("-1234567890123456789012345678.0123456789"), None),
+    ("float", 0.1, None),
+    ("bit", True, None),
+    ("time", datetime.time(1, 2, 3, 456789), None),
+    ("date", datetime.date(2024, 5, 6), None),
+    ("datetimeoffset", MOMENT.replace(
+        tzinfo=datetime.timezone(datetime.timedelta(hours=2))), None),
+])
+def test_bulk_copy_values(params, sql_type, value, expected):
+    conn = apymssql.connect(**params)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(f"CREATE TABLE #t (a {sql_type})")
+        conn.bulk_copy("#t", [(value,), (None,)])
+        cursor.execute("SELECT a FROM #t")
+        assert cursor.fetchall() == [(value if expected is None else expected,), (None,)]
+    finally:
+        conn.close()
+
+
+async def test_rollback_after_a_cancelled_batch(params):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute("CREATE TABLE #t (a int)")
+        await conn.commit()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(cursor.execute(
+                "INSERT INTO #t VALUES (1); WAITFOR DELAY '00:00:03'; INSERT INTO #t VALUES (2)",
+            ), 0.2)
+        await conn.rollback()
+        await cursor.execute("SELECT a FROM #t")
+        assert await cursor.fetchall() == []
+
+
 def test_bulk_copy_text(params):
     conn = apymssql.connect(**params)
     try:

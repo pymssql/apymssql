@@ -5,8 +5,22 @@ DB-API type objects and SQL Server type mappings.
 
 from __future__ import annotations
 
+import datetime
 from enum import IntEnum
 from typing import Any
+
+
+class datetime2(datetime.datetime):
+    """
+    A datetime that is sent with microseconds, as DATETIME2 accepts.
+
+    A plain datetime is sent with milliseconds, as DATETIME accepts, unless the connection
+    was opened with use_datetime2.
+
+    Example:
+        >>> value = apymssql.datetime2(2024, 1, 2, 3, 4, 5, 123456)
+        >>> cursor.execute("INSERT INTO t (d2) VALUES (%s)", (value,))
+    """
 
 
 class DBType(IntEnum):
