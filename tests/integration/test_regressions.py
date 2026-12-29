@@ -410,6 +410,15 @@ async def test_executemany_rowcount(run):
     assert run.cursor.rowcount == 0
 
 
+async def test_description_without_a_result_set(run):
+    await run("execute", "SELECT 1 AS a")
+    assert run.cursor.description[0][0] == "a"
+    await run("execute", "DECLARE @t TABLE (a int); INSERT INTO @t VALUES (1)")
+    assert run.cursor.description is None
+    await run("execute", "SELECT 1 AS a WHERE 1 = 0")
+    assert run.cursor.description[0][0] == "a"
+
+
 async def test_description_of_dates(run):
     now = "SYSDATETIME()"
     await run("execute", f"""

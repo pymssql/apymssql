@@ -61,8 +61,8 @@ class AsyncCursor:
 
     @property
     def description(self) -> list[tuple] | None:
-        """Get column descriptions."""
-        return self._description
+        """Get column descriptions; None without a result set."""
+        return self._description or None
 
     @property
     def rowcount(self) -> int:
