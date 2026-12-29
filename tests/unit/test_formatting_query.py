@@ -3,9 +3,13 @@
 Test parameters substitution.
 """
 
+import datetime
+import uuid
+from decimal import Decimal
+
 import pytest
 
-from apymssql.utils import format_query
+from apymssql.utils import _format_simple, format_query
 from apymssql.types import NoParams
 
 
@@ -256,3 +260,46 @@ def test_too_many_params():
     except ValueError as exc:
         if 'more placeholders in sql than params available' not in str(exc):
             raise
+
+
+@pytest.mark.parametrize("value, text", [
+    ("it's", "N'it''s'"),
+    ("%s", "N'%s'"),
+    (5, "5"),
+    (-1.5, "-1.5"),
+    (True, "1"),
+    (None, "NULL"),
+    (Decimal("-1.10"), "-1.10"),
+    (datetime.datetime(2020, 1, 2, 3, 4, 5, 6), "'2020-01-02T03:04:05.000006'"),
+    (datetime.date(2020, 1, 2), "'2020-01-02'"),
+    (datetime.time(3, 4), "'03:04:00'"),
+    (b"\x00\xff", "0x00ff"),
+    (uuid.UUID(int=5), "'00000000-0000-0000-0000-000000000005'"),
+])
+@pytest.mark.parametrize("kind", [tuple, list])
+def test_short_way_gives_the_same_text(value, text, kind):
+    expected = f"SELECT {text}, {text}".encode()
+    assert format_query("SELECT %s, %s", kind([value, value])) == expected
+    # A %% in the statement takes the general way
+    assert format_query("SELECT %s, %s -- %%", kind([value, value])) == expected + b" -- %"
+
+
+def test_subclass_takes_the_general_way():
+    class Text(str):
+        pass
+
+    assert _format_simple("SELECT %s", ("a",)) == b"SELECT N'a'"
+    assert _format_simple("SELECT %s", (Text("a"),)) is None
+    assert format_query("SELECT %s", (Text("a"),)) == b"SELECT N'a'"
+
+
+def test_long_statement_is_not_kept():
+    sql = "SELECT %s -- " + "x" * 20000
+    assert _format_simple(sql, (1,)) is None
+    assert format_query(sql, (1,)) == sql.replace("%s", "1").encode()
+
+
+@pytest.mark.parametrize("params", [(), (1,), (1, 2, 3)])
+def test_wrong_number_of_params(params):
+    with pytest.raises((TypeError, ValueError)):
+        format_query("SELECT %s, %s", params)

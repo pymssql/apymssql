@@ -94,9 +94,10 @@ class Cursor:
         """Check that connection is valid and return TDS connection."""
         if self._connection is None:
             raise InterfaceError("Cursor is closed")
-        if not self._connection.connected:
+        tds = self._connection._tds_conn
+        if tds is None or not tds.connected:
             raise InterfaceError("Connection is closed")
-        return self._connection._tds_conn
+        return tds
 
     def execute(self, operation: str, params: Any = NoParams) -> Cursor:
         """
@@ -177,8 +178,23 @@ class Cursor:
         Returns:
             A row as tuple or dict, or None if no more rows.
         """
-        rows = self._fetch(1)
-        return rows[0] if rows else None
+        tds = self._check_connection()
+        if self._description is None or self._finished:
+            self._fetch(1)  # Raises an error, or does nothing
+            return None
+
+        try:
+            row = tds.fetch_row(
+                ROW_FORMAT_DICT if self._as_dict else ROW_FORMAT_TUPLE, self._request)
+        except Exception as e:
+            raise OperationalError(f"Fetch failed: {e}")
+
+        if row is None:
+            self._rowcount = tds.rows_affected
+            self._finished = True
+        else:
+            self._rownumber += 1
+        return row
 
     def _fetch(self, size: int | None) -> list[tuple | dict]:
         """Fetch up to size rows, or all remaining rows."""

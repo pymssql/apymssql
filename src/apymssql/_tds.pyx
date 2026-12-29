@@ -21,7 +21,7 @@ from libc.errno cimport EAGAIN, EINTR, errno
 from libc.stdio cimport snprintf
 from libc.stdlib cimport free, realloc
 from libc.string cimport memcpy, memset, strncpy
-from posix.time cimport CLOCK_MONOTONIC, clock_gettime, timespec
+from posix.time cimport clock_gettime, clockid_t, timespec
 
 from apymssql._tds cimport (
     DBINT, DBPROCESS, LOGINREC, RETCODE, BYTE,
@@ -33,7 +33,7 @@ from apymssql._tds cimport (
     SYBMSDATETIMEOFFSET, SYBESMSG, DBDATEREC2,
     dbinit, dbexit, dblogin, dbloginfree, dbopen, dbclose, dbcancel, dbdead,
     dbversion, dbrpcinit, dbrpcsend,
-    dbcmd, dbsqlexec, dbsqlsend, dbsqlok, dbiordesc,
+    dbcmd, dbsqlexec, dbsqlsend, dbsqlok, dbmorecmds, dbiordesc, DBNUMERIC,
     dbresults, dbnextrow, dbnumcols, dbcolname, dbcoltype, dbcollen,
     dbdatlen, dbdata, dbcount, dbconvert, dbanydatecrack,
     dbsetuserdata, dbgetuserdata,
@@ -47,6 +47,7 @@ from apymssql._tds cimport (
 )
 
 cdef extern from "Python.h":
+    void PyObject_GC_UnTrack(object)
     Py_ssize_t PY_SSIZE_T_MAX
 
 cdef extern from "pythread.h" nogil:
@@ -353,10 +354,20 @@ cdef void *_grow(void *memory, size_t *size, size_t needed) noexcept nogil:
     return memory
 
 
+cdef extern from *:
+    """
+    /* Cheap enough to call it for every row; only Linux has it */
+    #ifndef CLOCK_MONOTONIC_COARSE
+    #define CLOCK_MONOTONIC_COARSE CLOCK_MONOTONIC
+    #endif
+    """
+    clockid_t CLOCK_MONOTONIC_COARSE
+
+
 cdef long long _milliseconds() noexcept nogil:
     cdef timespec now
 
-    clock_gettime(CLOCK_MONOTONIC, &now)
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &now)
     return <long long>now.tv_sec * 1000 + now.tv_nsec // 1000000
 
 
@@ -414,6 +425,41 @@ cdef int _read_block(DBPROCESS *dbproc, Block *block, int max_rows) noexcept nog
     return 0
 
 
+# The bytes of the value of a DBNUMERIC for each precision; the sign comes before them.
+cdef int *_NUMERIC_BYTES = [0, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 5, 6, 6, 7, 7, 8, 8]
+
+
+cdef int _numeric_text(DBNUMERIC *number, char *buf) noexcept nogil:
+    """
+    Write a number with at most 18 digits as text to the end of a buffer of
+    NUMERIC_BUF_SIZE bytes, as dbconvert() does. Return the length of the text.
+    """
+    cdef unsigned long long value = 0
+    cdef int i
+    cdef int digits = 0
+    cdef int pos = NUMERIC_BUF_SIZE
+
+    for i in range(1, _NUMERIC_BYTES[number.precision] + 1):
+        value = (value << 8) | number.array[i]
+    while value != 0 or digits <= number.scale:
+        if digits == number.scale and digits > 0:
+            pos -= 1
+            buf[pos] = c'.'
+        pos -= 1
+        buf[pos] = <char>(c'0' + value % 10)
+        value //= 10
+        digits += 1
+    if number.array[0] == 1:
+        pos -= 1
+        buf[pos] = c'-'
+    return NUMERIC_BUF_SIZE - pos
+
+
+cdef enum:
+    MAX_DIRECT_SQL = 4000  # Always fits into the empty send buffer of the socket
+    MAX_PEEK_BYTES = 32768
+
+
 cdef class TDSConnection:
     """
     Low-level connection to SQL Server via FreeTDS.
@@ -431,6 +477,9 @@ cdef class TDSConnection:
     cdef Block _block  # Rows that were read, but not converted yet
     cdef list _names  # Column names of the current result set, once a row was read
     cdef int *_types  # And the column types
+    cdef bint _rows_ended  # The last row of the current result set was read
+    cdef bint _has_timeout  # A query timeout, which only waiting in FreeTDS applies
+    cdef bint _encrypted  # As far as response_complete() has noticed
     cdef bint _converting  # _take_row() uses the memory of _block and _types
     cdef bint _detached  # That memory is no longer in use here; _take_row() frees it
     cdef int _tds_version
@@ -442,6 +491,9 @@ cdef class TDSConnection:
         self._tds_version = 0
         self.request = 0
         self._pending = False
+        self._rows_ended = False
+        self._has_timeout = False
+        self._encrypted = False
         memset(&self._block, 0, sizeof(Block))
         self._names = None
         self._types = NULL
@@ -464,8 +516,13 @@ cdef class TDSConnection:
                   login_timeout: int = 60,
                   tds_version: int | None = None,
                   encryption: int | None = None,
-                  read_only: bool = False):
-        """Create a new connection to SQL Server."""
+                  read_only: bool = False,
+                  first_sql: bytes = b""):
+        """
+        Create a new connection to SQL Server.
+
+        first_sql is sent together with the session settings, to save a round trip.
+        """
         global _open_connections
         cdef LOGINREC *login
         cdef RETCODE rtc
@@ -562,7 +619,7 @@ cdef class TDSConnection:
 
         if _default_query_timeout > 0:
             self.set_query_timeout(_default_query_timeout)
-        self.execute_sql(_SESSION_SETTINGS)
+        self.execute_sql(_SESSION_SETTINGS + first_sql)
 
     def __dealloc__(self):
         # No other thread can use the connection here, so the lock is not needed
@@ -673,6 +730,7 @@ cdef class TDSConnection:
     cdef void _drop_rows(self):
         """Forget the current result set in memory; the caller holds the lock."""
         self._names = None
+        self._rows_ended = False
         if self._converting and not self._detached:
             self._free_block()
         self._block.rows = 0
@@ -743,6 +801,7 @@ cdef class TDSConnection:
                 rtc = dbclropt(self.dbproc, DBSETTIME, NULL)
             if rtc != SUCCEED:
                 raise RuntimeError("Failed to set the query timeout")
+            self._has_timeout = timeout > 0
 
     def execute_sql(self, sql: bytes) -> int:
         """
@@ -766,6 +825,84 @@ cdef class TDSConnection:
             self._pending = True
             with nogil:
                 rtc = dbsqlexec(self.dbproc)
+            self._check_error(rtc)
+            self._find_result()
+            return self.request
+
+    # Statements without a thread: send_sql(), wait until fileno() is readable, and if
+    # response_complete() then finish_sql(). None of them waits for the server then.
+
+    def fileno(self) -> int:
+        """Return the socket, to wait for the answer."""
+        return dbiordesc(self.dbproc)
+
+    def send_sql(self, sql: bytes) -> bool:
+        """
+        Send a short statement and keep the lock; return False if this is not possible.
+
+        It returns False if it would have to wait, or if response_complete() could not
+        work. After True, the same thread must release the lock.
+        """
+        cdef RETCODE rtc
+
+        if self._has_timeout or self._encrypted or len(sql) > MAX_DIRECT_SQL or b"\0" in sql:
+            return False
+        # The lock is reentrant, but a statement must not start inside another one
+        if self.lock._is_owned() or not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if self.connected:
+                if self._pending and self._rows_ended and dbmorecmds(self.dbproc) == FAIL:
+                    self._pending = False  # The whole answer was read: nothing to cancel
+                if not self._pending:
+                    self._start_request()
+                    if dbcmd(self.dbproc, <const char *>sql) != SUCCEED:
+                        raise RuntimeError("Failed to set SQL command")
+                    self._pending = True
+                    rtc = dbsqlsend(self.dbproc)
+                    self._check_error(rtc)
+                    return True
+        except BaseException:
+            self.lock.release()
+            raise
+        self.lock.release()
+        return False
+
+    def response_complete(self) -> bool | None:
+        """
+        Return True if the whole answer has arrived, so that reading it cannot wait.
+
+        None means that a thread should read it: it is long or encrypted, or the
+        connection is lost.
+        """
+        cdef unsigned char buf[MAX_PEEK_BYTES]
+        cdef ssize_t received = recv(
+            dbiordesc(self.dbproc), buf, MAX_PEEK_BYTES, MSG_PEEK | MSG_DONTWAIT)
+        cdef ssize_t pos = 0
+        cdef int size
+
+        if received <= 0:
+            return None
+        if buf[0] == 0x17:  # TLS data
+            self._encrypted = True
+            return None
+        while pos + 8 <= received:
+            size = (buf[pos + 2] << 8) | buf[pos + 3]
+            if buf[pos] != 4 or size < 8:  # Not a packet with an answer
+                return None
+            if buf[pos + 1] & 1:  # The last packet
+                return pos + size <= received
+            pos += size
+        return None if received == MAX_PEEK_BYTES else False
+
+    def finish_sql(self, request) -> int:
+        """Do the rest of execute_sql() after send_sql(), and wait if necessary."""
+        cdef RETCODE rtc
+
+        with self.lock:
+            self._check_request(request)
+            with nogil:
+                rtc = dbsqlok(self.dbproc)
             self._check_error(rtc)
             self._find_result()
             return self.request
@@ -857,6 +994,11 @@ cdef class TDSConnection:
 
         # Decimal/Numeric
         if dbtype == SQLDECIMAL or dbtype == SQLNUMERIC:
+            if (1 <= (<DBNUMERIC *>data).precision <= 18
+                    and (<DBNUMERIC *>data).scale <= (<DBNUMERIC *>data).precision):
+                converted_len = _numeric_text(<DBNUMERIC *>data, buf)
+                return _Decimal(PyUnicode_DecodeASCII(
+                    buf + NUMERIC_BUF_SIZE - converted_len, converted_len, NULL))
             converted_len = dbconvert(
                 self.dbproc, dbtype, <BYTE *>data, -1,
                 SYBCHAR, <BYTE *>buf, NUMERIC_BUF_SIZE
@@ -984,6 +1126,7 @@ cdef class TDSConnection:
         block.ended = False
         self._trim_block()
         self._check_error(rtc)
+        self._rows_ended = rtc == NO_MORE_ROWS
         return 0
 
     cdef object _take_row(self, int row_format):
@@ -1025,6 +1168,7 @@ cdef class TDSConnection:
         cdef object item
         cdef tuple row
         cdef dict row_dict
+        cdef bint simple = True  # No value is an object of a Python class
 
         if row_format == ROW_FORMAT_TUPLE:
             row = PyTuple_New(columns)
@@ -1033,6 +1177,12 @@ cdef class TDSConnection:
                     data + value[col].offset, types[col], value[col].length)
                 Py_INCREF(item)  # PyTuple_SET_ITEM takes over a reference
                 PyTuple_SET_ITEM(row, col, item)
+                if types[col] == 36:  # SQLUNIQUEIDENTIFIER
+                    simple = False
+            if simple:
+                # The values refer to no other objects. The garbage collector would do the
+                # same when it sees the row for the first time.
+                PyObject_GC_UnTrack(row)
             return row
 
         row_dict = {}

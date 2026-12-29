@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 import weakref
-from decimal import Decimal
+from decimal import Context, Decimal
 
 import pytest
 
@@ -442,18 +442,18 @@ def threads(monkeypatch):
     calls = []
     run_in_thread = AsyncConnection._run
 
-    async def count(tds, function, *args):
+    async def count(conn, tds, function, *args):
         calls.append(function)
-        return await run_in_thread(tds, function, *args)
+        return await run_in_thread(conn, tds, function, *args)
 
-    monkeypatch.setattr(AsyncConnection, "_run", staticmethod(count))
+    monkeypatch.setattr(AsyncConnection, "_run", count)
     return calls
 
 
 NUMBERS = "SELECT n FROM (VALUES (1), (2), (3), (4)) AS t (n)"
 
 
-@pytest.mark.parametrize("count, calls", [(0, 6), (3, 3), (4, 2), (5, 1)])
+@pytest.mark.parametrize("count, calls", [(0, 5), (3, 2), (4, 1), (5, 0)])
 async def test_rows_read_ahead_need_no_thread(params, threads, count, calls):
     async with await apymssql.async_connect(**params, read_ahead_count=count) as conn:
         cursor = await conn.cursor()
@@ -467,7 +467,7 @@ async def test_pool_reads_ahead(params, threads):
         async with pool.acquire() as conn, conn.cursor() as cursor:
             await cursor.execute(NUMBERS)
             assert await cursor.fetchmany(2) == [(1,), (2,)]
-            assert len(threads) == 1
+            assert not threads
 
 
 async def test_negative_read_ahead_count(params):
@@ -553,6 +553,191 @@ async def test_cancelled_call_does_not_run_later(params):
                 await asyncio.wait_for(cursor.execute("SELECT 1"), 0.1)
         await asyncio.sleep(0.1)
         assert tds.request == request
+
+
+# Short answers without a thread
+
+LONG_ANSWER = "SELECT TOP 3000 a.number, a.name FROM master..spt_values a, master..spt_values b"
+
+
+async def test_short_answer_needs_no_thread(params, threads):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute("SELECT %s, N'é日'; SELECT 2", (1,))
+        assert await cursor.fetchall() == [(1, "é日")]
+        assert not threads
+        with pytest.raises(apymssql.OperationalError, match="zero"):
+            await cursor.execute("SELECT 1 / 0")
+            await cursor.fetchall()
+
+
+@pytest.mark.parametrize("options, sql", [
+    ({"timeout": 20}, "SELECT 1"),
+    ({"encryption": "require"}, "SELECT 1"),
+    ({}, "SELECT 1 -- " + "x" * 5000),
+    ({}, "SELECT 1, REPLICATE(CAST('x' AS varchar(max)), 100000)"),
+])
+async def test_other_statements_use_a_thread(params, threads, options, sql):
+    async with await apymssql.async_connect(**params, **options) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute(sql)
+        assert (await cursor.fetchall())[0][0] == 1
+        assert threads
+
+
+async def test_event_loop_without_add_reader(params, threads, monkeypatch):
+    def add_reader(*args):
+        raise NotImplementedError
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_reader", add_reader)
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        for number in range(3):
+            await cursor.execute("SELECT %s", (number,))
+            assert await cursor.fetchall() == [(number,)]
+        assert len(threads) >= 3
+
+
+async def test_timeout_of_an_async_query(params):
+    conn = await apymssql.async_connect(**params, timeout=1)
+    cursor = await conn.cursor()
+    start = time.perf_counter()
+    with pytest.raises(apymssql.OperationalError):
+        await cursor.execute("WAITFOR DELAY '00:00:05'")
+    assert time.perf_counter() - start < 4
+    await conn.close()
+
+
+async def test_waiting_for_an_answer_does_not_stop_the_event_loop(params):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        query = asyncio.create_task(cursor.execute("WAITFOR DELAY '00:00:00.500'; SELECT 1"))
+        turns = 0
+        while not query.done():
+            await asyncio.sleep(0.01)
+            turns += 1
+        assert turns > 20
+        assert await cursor.fetchall() == [(1,)]
+
+
+async def test_statement_after_a_cancelled_one_stops_it(params):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(cursor.execute("WAITFOR DELAY '00:00:03'; SELECT 1"), 0.1)
+        start = time.perf_counter()
+        await cursor.execute("SELECT 2")
+        assert await cursor.fetchall() == [(2,)]
+        assert time.perf_counter() - start < 1
+
+
+async def test_tasks_share_a_connection(params):
+    async with await apymssql.async_connect(**params) as conn:
+        async def query(number):
+            async with conn.cursor() as cursor:
+                await cursor.execute("WAITFOR DELAY '00:00:00.010'; SELECT %s", (number,))
+                try:
+                    return await cursor.fetchone() == (number,)
+                except apymssql.OperationalError as e:
+                    return "newer statement" in str(e)
+
+        assert all(await asyncio.gather(*map(query, range(50))))
+
+
+async def test_commit_does_not_cancel_the_query_of_another_task(params):
+    async with await apymssql.async_connect(**params) as conn:
+        cursor = await conn.cursor()
+        for _ in range(100):
+            await asyncio.gather(conn.commit(), cursor.execute(LONG_ANSWER))
+            await asyncio.gather(cursor.execute(LONG_ANSWER), conn.commit())
+
+
+async def test_first_queries_of_a_shared_connection(params):
+    for _ in range(5):
+        conn = AsyncConnection(**params)  # The first query connects
+        cursors = [await conn.cursor() for _ in range(5)]
+        await asyncio.gather(*(cursor.execute(LONG_ANSWER) for cursor in cursors))
+        await conn.close()
+
+
+async def test_close_waits_for_the_query_of_another_task(params):
+    for _ in range(5):
+        conn = await apymssql.async_connect(**params)
+        cursor = await conn.cursor()
+        query = asyncio.create_task(
+            cursor.execute("WAITFOR DELAY '00:00:00.100'; " + LONG_ANSWER))
+        await asyncio.sleep(0.02)
+        assert conn._busy()
+        await conn.close()
+        await query
+        assert not conn._busy()
+
+
+# Connecting, rows and values
+
+@pytest.mark.parametrize("autocommit, count", [(False, 1), (True, 0)])
+async def test_transaction_of_a_new_connection(params, autocommit, count):
+    sql = "SELECT @@TRANCOUNT"
+    assert value(params, sql, autocommit=autocommit) == count
+    async with await apymssql.async_connect(**params, autocommit=autocommit) as conn:
+        cursor = await conn.cursor()
+        await cursor.execute(sql)
+        assert await cursor.fetchone() == (count,)
+
+
+async def test_decimals(run):
+    numbers = []
+    for precision in range(1, 39):
+        for scale in {0, 1, precision // 2, precision - 1, precision}:
+            digits = ("1234567890" * 4)[:precision]
+            number = f"{digits[:precision - scale]}.{digits[precision - scale:]}"
+            for text in (number, "-" + number, "0", "9" * (precision - scale) or "0"):
+                numbers.append((text, precision, scale))
+    for start in range(0, len(numbers), 100):
+        part = numbers[start:start + 100]
+        await run("execute", "SELECT " + ", ".join(
+            f"CAST('{text}' AS decimal({p}, {s}))" for text, p, s in part))
+        row = await run("fetchone")
+        # The number of digits after the point has to be right too
+        assert [format(number, "f") for number in row] == [
+            format(Decimal(text).quantize(Decimal(1).scaleb(-s), context=Context(prec=60)), "f")
+            for text, p, s in part]
+
+
+async def test_garbage_collector_and_rows(run):
+    await run("execute", "SELECT 1, N'a', CAST(1 AS decimal(9, 2)), GETDATE(), NULL")
+    assert not gc.is_tracked(await run("fetchone"))
+    await run("execute", "SELECT NEWID()")
+    assert gc.is_tracked(await run("fetchone"))
+
+
+def test_fetchone_state(params):
+    conn = apymssql.connect(**params)
+    cursor = conn.cursor()
+    cursor.execute(NUMBERS)
+    for number in range(1, 5):
+        assert cursor.fetchone() == (number,)
+        assert cursor.rownumber == number
+    assert cursor.fetchone() is None
+    assert cursor.fetchone() is None
+    assert (cursor.rownumber, cursor.rowcount) == (4, 4)
+    conn.close()
+    with pytest.raises(apymssql.InterfaceError):
+        cursor.fetchone()
+
+
+def test_bulk_copy_text(params):
+    conn = apymssql.connect(**params)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("CREATE TABLE #t (a nvarchar(20), b varchar(20), c uniqueidentifier)")
+        guid = uuid.uuid4()
+        rows = [("é日'本", "it's", guid), ("\U0001f600", None, None)]
+        conn.bulk_copy("#t", rows)
+        cursor.execute("SELECT * FROM #t ORDER BY b DESC")
+        assert cursor.fetchall() == rows
+    finally:
+        conn.close()
 
 
 # Pool
@@ -653,7 +838,8 @@ async def test_cancelled_query_does_not_block_or_shrink_the_pool(params):
 
 
 async def test_cancelled_autocommit_does_not_reach_the_next_user(params):
-    async with apymssql.create_pool(**params, max_size=1) as pool:
+    # With a timeout a thread waits for the query, and autocommit() has to wait for that
+    async with apymssql.create_pool(**params, max_size=1, timeout=20) as pool:
         async with pool.acquire() as conn:
             cursor = await conn.cursor()
             for call in (cursor.execute("WAITFOR DELAY '00:00:00.500'"), conn.autocommit(True)):

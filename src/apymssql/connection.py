@@ -111,14 +111,12 @@ class Connection:
                 tds_version=tds_ver,
                 encryption=enc,
                 read_only=read_only,
+                # Start transaction if not autocommit
+                first_sql=b"" if autocommit else b"BEGIN TRAN",
             )
 
             if timeout > 0:
                 self._tds_conn.set_query_timeout(timeout)
-
-            # Start transaction if not autocommit
-            if not autocommit:
-                self._execute_sql("BEGIN TRAN")
 
         except Exception as e:
             if isinstance(e, (InterfaceError, OperationalError)):
@@ -328,7 +326,7 @@ class Connection:
             return str(value)
         if isinstance(value, str):
             escaped = value.replace("'", "''")
-            return f"'{escaped}'"
+            return f"N'{escaped}'"
         if isinstance(value, bytes):
             return f"0x{value.hex()}"
         if isinstance(value, datetime.datetime):
@@ -337,7 +335,7 @@ class Connection:
             return f"'{value.isoformat()}'"
 
         escaped = str(value).replace("'", "''")
-        return f"'{escaped}'"
+        return f"N'{escaped}'"
 
     def __enter__(self) -> Connection:
         """Context manager entry."""

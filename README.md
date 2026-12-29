@@ -211,10 +211,25 @@ pool = apymssql.create_pool("localhost", "sa", "password", read_ahead_count=500)
 
 ### Many Async Connections
 
-Async calls that use the server need a thread of asyncio's default executor, which has CPU
-count + 4 threads, at most 32. If queries that wait for a lock use all of them, the
-`commit()` that would release the lock cannot run. With more connections than that, set a
-larger executor with `loop.set_default_executor()`, or `SET LOCK_TIMEOUT`.
+The event loop itself sends short statements (up to 4,000 bytes) and reads short answers.
+Other async calls that use the server need a thread of asyncio's default executor, which
+has CPU count + 4 threads, at most 32. These are long statements and answers, `commit()`
+and `rollback()`, all statements of a connection with `timeout` or encryption, and all
+statements in the default event loop of Windows.
+
+If queries that wait for a lock use all threads, the `commit()` that would release the
+lock cannot run. With more connections than that, set a larger executor with
+`loop.set_default_executor()`, or `SET LOCK_TIMEOUT`.
+
+A `timeout` in `freetds.conf` has no effect on statements that the event loop sends. Use
+the `timeout` parameter instead.
+
+### Cancelling Async Queries
+
+After a query was cancelled, for example by `asyncio.wait_for()`, the next statement on
+the connection stops it on the server. A cancelled `INSERT` may or may not have been
+carried out. If a thread was already waiting for the answer, the next statement waits
+until the cancelled query ends.
 
 ### Transactions
 

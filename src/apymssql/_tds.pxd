@@ -73,6 +73,7 @@ cdef extern from "sybfront.h" nogil:
     RETCODE dbsqlexec(DBPROCESS *dbproc)
     RETCODE dbsqlsend(DBPROCESS *dbproc)
     RETCODE dbsqlok(DBPROCESS *dbproc)
+    RETCODE dbmorecmds(DBPROCESS *dbproc)
     int dbiordesc(DBPROCESS *dbproc)
     
     # Results
@@ -121,6 +122,11 @@ cdef extern from "sybfront.h" nogil:
     EHANDLEFUNC dberrhandle(EHANDLEFUNC handler)
     MHANDLEFUNC dbmsghandle(MHANDLEFUNC handler)
     
+    ctypedef struct DBNUMERIC:
+        BYTE precision
+        BYTE scale
+        BYTE array[33]
+
     # Date/time structures
     ctypedef struct DBDATEREC:
         int year

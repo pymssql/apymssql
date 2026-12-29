@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from apymssql.pool import ConnectionPool
 
 
+# How often to let other tasks run while the rest of an answer is probably on its way
+MAX_LOOP_TURNS = 3
+
+
 class AsyncConnection:
     """
     Asynchronous connection to Microsoft SQL Server.
@@ -86,20 +90,32 @@ class AsyncConnection:
         self._tds_conn: TDSConnection | None = None
         self._closed = False
         self._lock = asyncio.Lock()
+        self._use_loop = True  # False if the event loop cannot wait for sockets
+        self._loop_free = asyncio.Event()  # Not set while _run_in_loop() is running
+        self._loop_free.set()
+        self._thread_calls = 0  # Calls of _run() that wait for a thread or use one
 
     async def _get_tds_connection(self) -> TDSConnection:
-        """Get the TDS connection; connect if this has never been done."""
-        async with self._lock:
-            if self._tds_conn is None and not self._closed:
-                await self._connect()
-                if self._closed:  # close() was called meanwhile
-                    tds, self._tds_conn = self._tds_conn, None
-                    loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(None, tds.close)
-            # Do not connect again: the transaction and temporary tables are gone
-            if not self.connected:
-                raise InterfaceError("Connection is closed")
-            return self._tds_conn
+        """
+        Get the TDS connection; connect if this has never been done.
+
+        This waits for a statement of another task that _run_in_loop() executes. Use the
+        result before the next await, so that no other task can start one.
+        """
+        if self._tds_conn is None and not self._closed:
+            async with self._lock:
+                if self._tds_conn is None and not self._closed:
+                    await self._connect()
+                    if self._closed:  # close() was called meanwhile
+                        tds, self._tds_conn = self._tds_conn, None
+                        loop = asyncio.get_running_loop()
+                        await loop.run_in_executor(None, tds.close)
+        while not self._loop_free.is_set():
+            await self._loop_free.wait()
+        # Do not connect again: the transaction and temporary tables are gone
+        if not self.connected:
+            raise InterfaceError("Connection is closed")
+        return self._tds_conn
 
     async def _connect(self) -> None:
         """Establish connection to SQL Server."""
@@ -130,14 +146,12 @@ class AsyncConnection:
             tds_version=self._tds_version,
             encryption=self._encryption,
             read_only=self._read_only,
+            # Start transaction if not autocommit
+            first_sql=b"" if self._autocommit else b"BEGIN TRAN",
         )
 
         if self._timeout > 0:
             tds.set_query_timeout(self._timeout)
-
-        # Start transaction if not autocommit
-        if not self._autocommit:
-            tds.execute_sql(b"BEGIN TRAN")
 
         return tds
 
@@ -147,8 +161,7 @@ class AsyncConnection:
             b"IF @@TRANCOUNT > 0 ROLLBACK TRAN" if status else b"BEGIN TRAN")
         self._autocommit = status
 
-    @staticmethod
-    async def _run(tds: TDSConnection, function: Callable[..., Any], *args: Any) -> Any:
+    async def _run(self, tds: TDSConnection, function: Callable[..., Any], *args: Any) -> Any:
         """
         Call function(tds, *args) in a worker thread that holds the lock of the connection.
 
@@ -162,11 +175,64 @@ class AsyncConnection:
             with tds.lock:
                 return None if abandoned else function(tds, *args)
 
+        self._thread_calls += 1
         try:
             return await asyncio.get_running_loop().run_in_executor(None, work)
         except asyncio.CancelledError:
             abandoned = True
             raise
+        finally:
+            self._thread_calls -= 1
+
+    async def _run_in_loop(
+        self, tds: TDSConnection, query: bytes, finish: Callable[..., Any], *args: Any,
+    ) -> Any:
+        """
+        Execute a query and return finish(tds, request, *args), if possible without a thread.
+
+        Return None if the query was not sent. The event loop never waits for the server:
+        if the answer is long or arrives slowly, a thread reads it.
+
+        If this is cancelled, the next statement cancels the query on the server.
+        """
+        # A call that waits for the lock could get it before the thread that reads the
+        # answer, and then cancel this query
+        if not self._use_loop or self._thread_calls or not tds.send_sql(query):
+            return None
+        self._loop_free.clear()
+        try:
+            try:
+                request = tds.request
+                if await self._wait_for_answer(tds):
+                    return finish(tds, request, *args)
+            finally:
+                tds.lock.release()
+            return await self._run(tds, finish, request, *args)
+        finally:
+            self._loop_free.set()
+
+    async def _wait_for_answer(self, tds: TDSConnection) -> bool:
+        """Wait for the answer; return False if a thread has to read it."""
+        loop = asyncio.get_running_loop()
+        fd = tds.fileno()
+        readable = loop.create_future()
+        try:
+            loop.add_reader(fd, _set_readable, readable)
+        except NotImplementedError:  # The default event loop of Windows
+            self._use_loop = False
+            return False
+        try:
+            await readable
+        finally:
+            loop.remove_reader(fd)
+
+        complete = tds.response_complete()
+        for _ in range(MAX_LOOP_TURNS):
+            if complete is not False:
+                break
+            await asyncio.sleep(0)
+            complete = tds.response_complete()
+        return complete is True
 
     @staticmethod
     def _close_tds_connection(tds: TDSConnection, rollback: bool) -> None:
@@ -279,6 +345,8 @@ class AsyncConnection:
         self._tds_conn = None
 
         if tds is not None:
+            while not self._loop_free.is_set():
+                await self._loop_free.wait()
             # Waits for a thread that still uses the connection after a cancelled task
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
@@ -286,10 +354,12 @@ class AsyncConnection:
             )
 
     def _busy(self) -> bool:
-        """Check if a thread still uses the connection, after a cancelled task."""
+        """Check if a thread or another task still uses the connection."""
         tds = self._tds_conn
         if tds is None:
             return False
+        if not self._loop_free.is_set():  # The lock is reentrant and does not tell this
+            return True
         if tds.lock.acquire(blocking=False):
             tds.lock.release()
             return False
@@ -338,6 +408,11 @@ class AsyncConnection:
         # Do not close it here: after a cancelled task a thread may still use it, and
         # waiting would stop the event loop. It closes when nothing refers to it.
         self._tds_conn = None
+
+
+def _set_readable(future: asyncio.Future) -> None:
+    if not future.done():
+        future.set_result(None)
 
 
 async def async_connect(

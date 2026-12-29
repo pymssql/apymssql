@@ -2,8 +2,12 @@
 Utility functions for apymssql.
 """
 
+import datetime
+import decimal
+import functools
 import re
-from collections.abc import Awaitable, Callable, Coroutine
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from typing import Any
 
 from apymssql.exceptions import InterfaceError, ProgrammingError
@@ -131,7 +135,6 @@ def format_param(value: Any, use_n_prefix: bool = False) -> str:
         return f"{prefix}{escaped}'"
 
     # datetime types
-    import datetime
     if isinstance(value, datetime.datetime):
         return f"'{value.isoformat()}'"
     if isinstance(value, datetime.date):
@@ -140,12 +143,10 @@ def format_param(value: Any, use_n_prefix: bool = False) -> str:
         return f"'{value.isoformat()}'"
 
     # decimal
-    from decimal import Decimal
-    if isinstance(value, Decimal):
+    if isinstance(value, decimal.Decimal):
         return str(value)
 
     # uuid
-    import uuid
     if isinstance(value, uuid.UUID):
         return f"'{str(value)}'"
 
@@ -266,6 +267,48 @@ def _check_params_count(operation: str, params: tuple) -> None:
         raise ValueError('more placeholders in sql than params available')
 
 
+# How format_query() formats the usual types. Only for exactly these types: a subclass can
+# behave differently.
+_FORMATTERS: dict[type, Callable[[Any], str]] = {
+    str: lambda value: "N'" + value.replace("'", "''") + "'",
+    int: str,
+    float: str,
+    bool: lambda value: "1" if value else "0",
+    type(None): lambda value: "NULL",
+    decimal.Decimal: str,
+    datetime.datetime: lambda value: f"'{value.isoformat()}'",
+    datetime.date: lambda value: f"'{value.isoformat()}'",
+    datetime.time: lambda value: f"'{value.isoformat()}'",
+    bytes: lambda value: f"0x{value.hex()}",
+    uuid.UUID: lambda value: f"'{value}'",
+}
+_MAX_SPLIT_LENGTH = 16384  # Longer statements are not kept in memory
+
+
+@functools.lru_cache(maxsize=128)
+def _split_operation(operation: str) -> tuple[str, ...] | None:
+    """Split a statement at each %s; return None if it has any other percent sign."""
+    pieces = operation.split("%s")
+    return None if any("%" in piece for piece in pieces) else tuple(pieces)
+
+
+def _format_simple(operation: str, params: Sequence[Any]) -> bytes | None:
+    """Do the work of format_query() for usual statements; return None for others."""
+    if len(operation) > _MAX_SPLIT_LENGTH:
+        return None
+    pieces = _split_operation(operation)
+    if pieces is None or len(pieces) != len(params) + 1:
+        return None
+    parts = [pieces[0]]
+    for value, piece in zip(params, pieces[1:]):
+        formatter = _FORMATTERS.get(type(value))
+        if formatter is None:
+            return None
+        parts.append(formatter(value))
+        parts.append(piece)
+    return "".join(parts).encode("utf-8")
+
+
 def format_query(operation: str, params: Any = NoParams) -> bytes:
     """
     Format query with parameters.
@@ -300,6 +343,11 @@ def format_query(operation: str, params: Any = NoParams) -> bytes:
             params = (params,)
             formatted = operation % tuple(format_param(p, use_n_prefix=True) for p in params)
         return formatted.encode('utf-8')
+
+    if type(operation) is str and type(params) in (tuple, list):
+        simple = _format_simple(operation, params)
+        if simple is not None:
+            return simple
 
     # Transform operation based on param types
     operation = _transform_operation(operation, params)

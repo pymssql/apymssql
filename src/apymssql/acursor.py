@@ -133,6 +133,13 @@ class AsyncCursor:
         """Execute a query; return its request and the first result set."""
         return tds.execute_sql(query), cls._describe(tds, row_format, count)
 
+    @classmethod
+    def _finish(
+        cls, tds: TDSConnection, request: int, row_format: int, count: int,
+    ) -> tuple[int, tuple]:
+        """Do the rest of _execute() for a query that was already sent."""
+        return tds.finish_sql(request), cls._describe(tds, row_format, count)
+
     @staticmethod
     def _fetch_rows(
         tds: TDSConnection, row_format: int, size: int | None, request: int,
@@ -199,10 +206,12 @@ class AsyncCursor:
         try:
             query = format_query(operation, params)
 
-            # Run sync execute in thread pool
-            self._request, result = await conn._run(
-                tds, self._execute, query, self._row_format, conn._read_ahead_count,
-            )
+            options = (self._row_format, conn._read_ahead_count)
+            answer = await conn._run_in_loop(tds, query, self._finish, *options)
+            if answer is None:
+                # Run sync execute in thread pool
+                answer = await conn._run(tds, self._execute, query, *options)
+            self._request, result = answer
             self._set_result(*result)
             self._finished = self._no_more_sets = not self._description
 
